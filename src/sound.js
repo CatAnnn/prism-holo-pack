@@ -16,16 +16,14 @@ export function createSoundController() {
   let ctx = null;
   let api = null;
   let muted = false;
+  let pendingRipSource = null;
 
   try {
     muted = localStorage.getItem('smkt-pack-muted') === '1';
   } catch {}
 
-  function initAudio() {
-    if (api) {
-      if (ctx && ctx.state === 'suspended') ctx.resume().catch(() => {});
-      return;
-    }
+  function prepareAudio() {
+    if (api) return;
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return;
 
@@ -48,7 +46,7 @@ export function createSoundController() {
       master.gain.value = muted ? 0 : 0.78;
 
       master.connect(compressor).connect(ctx.destination);
-      reverb.connect(wet).connect(master);
+      let reverbReady = false;
 
       const buildBuffer = (channels, seconds, filler) => {
         const buf = ctx.createBuffer(channels, Math.floor(seconds * sr), sr);
@@ -56,33 +54,45 @@ export function createSoundController() {
         return buf;
       };
 
-      const whiteNoise = buildBuffer(1, 2.0, (data) => {
+      const whiteNoise = buildBuffer(1, 1.0, (data) => {
         for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
       });
 
-      const foilCrackle = buildBuffer(1, 2.0, (data) => {
-        for (let n = 0; n < 880; n++) {
-          const offset = Math.floor(Math.random() * (data.length - 380));
+      const foilCrackle = buildBuffer(1, 1.0, (data) => {
+        for (let n = 0; n < 420; n++) {
+          const offset = Math.floor(Math.random() * (data.length - 300));
           const amp = Math.pow(Math.random(), 2.9) * (Math.random() < 0.5 ? -1 : 1);
-          const span = 28 + Math.floor(Math.random() * 240);
+          const span = 24 + Math.floor(Math.random() * 200);
           for (let i = 0; i < span; i++) {
             data[offset + i] += amp * (Math.random() * 2 - 1) * Math.exp((-i / span) * 4.8);
           }
         }
       });
 
-      reverb.buffer = buildBuffer(2, 0.85, (data) => {
-        let lp = 0;
-        for (let i = 0; i < data.length; i++) {
-          const u = i / data.length;
-          lp += (Math.random() * 2 - 1 - lp) * (0.48 - 0.4 * u);
-          data[i] = lp * Math.pow(1 - u, 3);
-        }
-      });
+      // 延迟生成立体声混响卷积核，避免首次点击/按住撕包时阻塞主线程
+      const deferReverb = () => {
+        try {
+          reverb.buffer = buildBuffer(2, 0.65, (data) => {
+            let lp = 0;
+            for (let i = 0; i < data.length; i++) {
+              const u = i / data.length;
+              lp += (Math.random() * 2 - 1 - lp) * (0.48 - 0.4 * u);
+              data[i] = lp * Math.pow(1 - u, 3);
+            }
+          });
+          reverb.connect(wet).connect(master);
+          reverbReady = true;
+        } catch {}
+      };
+      if (typeof requestIdleCallback === 'function') {
+        requestIdleCallback(deferReverb, { timeout: 250 });
+      } else {
+        setTimeout(deferReverb, 30);
+      }
 
       const route = (node, sendLevel = 0) => {
         node.connect(master);
-        if (sendLevel > 0) {
+        if (sendLevel > 0 && reverbReady) {
           const send = ctx.createGain();
           send.gain.value = sendLevel;
           node.connect(send).connect(reverb);
@@ -134,7 +144,7 @@ export function createSoundController() {
 
         src.connect(filter).connect(g).connect(panner);
         route(panner, send);
-        src.start(at, Math.random() * 1.5);
+        src.start(at, Math.random() * 0.8);
         src.stop(at + dur + 0.02);
       };
 
@@ -203,7 +213,7 @@ export function createSoundController() {
 
       ripSource.connect(ripBand).connect(ripLowpass).connect(ripGain);
       route(ripGain, 0.12);
-      ripSource.start();
+      pendingRipSource = ripSource;
 
       let currentRip = 0;
 
@@ -317,12 +327,46 @@ export function createSoundController() {
         },
       };
     } catch {
+      pendingRipSource = null;
+      ctx?.close().catch(() => {});
+      ctx = null;
       api = null;
     }
   }
 
-  for (const evt of ['pointerdown', 'pointerup', 'touchend', 'click', 'keydown']) {
-    window.addEventListener(evt, initAudio, { capture: true, passive: true });
+  function initAudio() {
+    prepareAudio();
+    if (!api) return;
+    if (ctx.state === 'suspended' || ctx.state === 'interrupted') ctx.resume().catch(() => {});
+    if (pendingRipSource) {
+      pendingRipSource.start();
+      pendingRipSource = null;
+    }
+  }
+
+  // 触屏端在首屏展示后的空闲时间准备音频，播放仍由用户手势启动。
+  if (!muted && window.matchMedia('(pointer: coarse)').matches) {
+    const prepareIfVisible = () => {
+      if (!document.hidden && !muted) prepareAudio();
+    };
+    requestAnimationFrame(() => {
+      if (typeof requestIdleCallback === 'function') requestIdleCallback(prepareIfVisible);
+      else setTimeout(prepareIfVisible, 0);
+    });
+  }
+
+  const unlockEvents = ['pointerdown', 'pointerup', 'touchend', 'click', 'keydown'];
+  function handleUnlock() {
+    if (muted) return;
+    initAudio();
+    if (api && ctx && ctx.state === 'running') {
+      for (const evt of unlockEvents) {
+        window.removeEventListener(evt, handleUnlock, { capture: true });
+      }
+    }
+  }
+  for (const evt of unlockEvents) {
+    window.addEventListener(evt, handleUnlock, { capture: true, passive: true });
   }
 
   document.addEventListener('visibilitychange', () => {
@@ -334,8 +378,8 @@ export function createSoundController() {
       return muted;
     },
     toggleMute() {
-      initAudio();
       muted = !muted;
+      if (!muted) initAudio();
       api?.setMuted(muted);
       if (!muted) api?.click();
       try {
@@ -346,7 +390,7 @@ export function createSoundController() {
     call(method, ...args) {
       try {
         window.__smktSfxHook?.(method, args);
-        api?.[method]?.(...args);
+        if (!pendingRipSource && (!muted || method === 'setRip')) api?.[method]?.(...args);
       } catch {}
     },
   };

@@ -45,7 +45,7 @@
     radial-gradient(closest-side, rgba(0, 0, 0, 0.82), rgba(0, 0, 0, 0.36) 56%, transparent);
   --grain-opacity: 0.028;
 
-  --chrome-surface: rgba(13, 18, 16, 0.78);
+  --chrome-surface: rgba(13, 18, 16, 0.86);
   --chrome-border: rgba(255, 255, 255, 0.11);
   --chrome-specular: rgba(255, 255, 255, 0.16);
   --chrome-sep: rgba(255, 255, 255, 0.1);
@@ -73,11 +73,11 @@
     #9c8aff 20%,
     #ff75a8 25%
   );
-  --holo-glitter: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='156' height='156'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.82' seed='11' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 14 0 0 0 -8.5'/></filter><rect width='156' height='156' filter='url(%23n)'/></svg>");
-  --stage-noise: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='180' height='180'><filter id='g'><feTurbulence type='fractalNoise' baseFrequency='0.78' numOctaves='2' stitchTiles='stitch'/></filter><rect width='180' height='180' filter='url(%23g)'/></svg>");
+  /* 轻量矢量星尘遮罩（替代高开销 feTurbulence 实时滤镜） */
+  --holo-glitter: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='96' height='96' fill='%23fff'><circle cx='12' cy='14' r='1.3' fill-opacity='.85'/><circle cx='38' cy='8' r='.9' fill-opacity='.65'/><circle cx='66' cy='22' r='1.4' fill-opacity='.9'/><circle cx='86' cy='12' r='.8' fill-opacity='.6'/><circle cx='24' cy='42' r='1.1' fill-opacity='.75'/><circle cx='52' cy='38' r='1.5' fill-opacity='.9'/><circle cx='78' cy='48' r='1' fill-opacity='.7'/><circle cx='10' cy='68' r='1.4' fill-opacity='.85'/><circle cx='34' cy='76' r='.9' fill-opacity='.65'/><circle cx='60' cy='70' r='1.2' fill-opacity='.8'/><circle cx='84' cy='82' r='1.4' fill-opacity='.85'/><circle cx='46' cy='90' r='.85' fill-opacity='.6'/><path d='M18 26l1 3 3 1-3 1-1 3-1-3-3-1 3-1zM72 34l1 2.5 2.5 1-2.5 1-1 2.5-1-2.5-2.5-1 2.5-1zM44 60l1.2 3.2 3.2 1.2-3.2 1.2-1.2 3.2-1.2-3.2-3.2-1.2 3.2-1.2z' fill-opacity='.92'/></svg>");
 }
 
-/* 白昼建筑光学玻璃展台（SimpleMkt 亮色主题） */
+/* 白昼建筑光学玻璃展台（SimpleMkt 亮色主题，默认优先） */
 html[data-studio-light="day"] {
   --focus-ring: #1A6B3A;
   --stage-bg: #f3f4f3;
@@ -90,7 +90,7 @@ html[data-studio-light="day"] {
     radial-gradient(closest-side, rgba(20, 26, 22, 0.32), rgba(20, 26, 22, 0.1) 58%, transparent);
   --grain-opacity: 0.018;
 
-  --chrome-surface: rgba(255, 255, 255, 0.86);
+  --chrome-surface: rgba(255, 255, 255, 0.92);
   --chrome-border: #D8D8D6;
   --chrome-specular: rgba(255, 255, 255, 0.94);
   --chrome-sep: #EBEBEA;
@@ -217,9 +217,10 @@ html[data-studio-light="day"] .brand-wordmark-dark {
   border-radius: 999px;
   background: var(--chrome-surface);
   border: 1px solid var(--chrome-border);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   box-shadow: var(--chrome-shadow);
+  contain: layout style;
 }
 
 .util-btn {
@@ -356,20 +357,23 @@ html[data-studio-light="day"] .icon-darkroom {
   height: 100%;
   object-fit: cover;
   object-position: center 54%;
-  transition: opacity 0.42s var(--ease-out);
+  transition: opacity 0.42s var(--ease-out), visibility 0.42s;
 }
 
 html[data-studio-light="dark"] .stage-backdrop-light,
 html[data-studio-light="day"] .stage-backdrop-dark {
   opacity: 0;
+  visibility: hidden;
 }
 
 html[data-studio-light="dark"] .stage-backdrop-dark {
   opacity: 0.94;
+  visibility: visible;
 }
 
 html[data-studio-light="day"] .stage-backdrop-light {
   opacity: 0.96;
+  visibility: visible;
 }
 
 .stage-vignette {
@@ -384,15 +388,6 @@ html[data-studio-light="day"] .stage-backdrop-light {
   background: var(--spotlight-bg);
   pointer-events: none;
   transition: opacity 0.35s var(--ease-out);
-}
-
-.stage-grain {
-  position: absolute;
-  inset: 0;
-  background: var(--stage-noise) 0 0 / 180px 180px repeat;
-  opacity: var(--grain-opacity);
-  mix-blend-mode: overlay;
-  pointer-events: none;
 }
 
 .stage::after {
@@ -446,15 +441,15 @@ html[data-studio-light="day"] .stage-backdrop-light {
   position: absolute;
   left: 50%;
   top: 47%;
-  width: calc(var(--pack-w) * 1.56);
-  height: calc(var(--pack-h) * 1.28);
+  width: calc(var(--pack-w) * 1.72);
+  height: calc(var(--pack-h) * 1.38);
   translate: -50% -50%;
   border-radius: 50%;
-  background: radial-gradient(closest-side, var(--peek-aura, rgba(255, 196, 56, 0.58)), transparent 74%);
-  filter: blur(22px);
+  background: radial-gradient(closest-side, var(--peek-aura, rgba(255, 196, 56, 0.52)) 0%, transparent 78%);
   opacity: 0;
   scale: 0.86;
   pointer-events: none;
+  will-change: opacity, scale;
   transition: opacity 0.38s var(--ease-out), scale 0.45s var(--ease-out);
 }
 
@@ -514,12 +509,20 @@ html[data-studio-light="day"] .stage-backdrop-light {
   position: absolute;
   left: 50%;
   top: 50%;
-  width: calc(var(--pack-w) * 1.02);
-  height: calc(var(--pack-w) * 0.2);
-  margin: calc(var(--pack-w) * -0.1) 0 0 calc(var(--pack-w) * -0.51);
+  width: calc(var(--pack-w) * 1.12);
+  height: calc(var(--pack-w) * 0.24);
+  margin: calc(var(--pack-w) * -0.12) 0 0 calc(var(--pack-w) * -0.56);
   border-radius: 50%;
   background: var(--ground-shadow-bg);
-  filter: blur(8px);
+  pointer-events: none;
+  will-change: transform, opacity;
+}
+
+.light-jet-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
   pointer-events: none;
 }
 
@@ -561,9 +564,9 @@ html[data-studio-light="day"] .stage-backdrop-light {
     ) 0 50% / 100% calc(100% - 2 * var(--crimp-h)) no-repeat,
     /* 极细拉丝镀铝膜纵纹 */
     repeating-linear-gradient(90deg, rgba(255, 255, 255, 0.026) 0 1px, transparent 1px 3px),
-    /* 枕式鼓包中心金属高光与四角收紧暗角 */
+    /* 枕式鼓包中心金属高光与四角收紧暗角（静态渐变避免逐帧重绘） */
     radial-gradient(
-      78% 56% at calc(44% + var(--glint-x, 0) * 3%) 47%,
+      78% 56% at 44% 47%,
       color-mix(in srgb, var(--pack-highlight) 58%, #ffffff) 0%,
       color-mix(in srgb, var(--pack-color) 82%, var(--pack-highlight)) 34%,
       var(--pack-color) 68%,
@@ -589,7 +592,7 @@ html[data-studio-light="day"] .stage-backdrop-light {
   pointer-events: none;
 }
 
-/* 随倾角游走的宽幅金属镜面反光带 */
+/* 随倾角游走的宽幅金属镜面反光带（纯 GPU 合成 transform + opacity） */
 .pouch-face::before {
   background: linear-gradient(
     108deg,
@@ -600,15 +603,21 @@ html[data-studio-light="day"] .stage-backdrop-light {
     transparent 56%
   );
   mask: linear-gradient(transparent 6%, #000 13% 87%, transparent 94%);
-  translate: calc(var(--glint-x, 0) * 6%) 0;
+  transform: translate3d(calc(var(--glint-x, 0) * 6%), 0, 0);
   opacity: var(--glint-op, 0.82);
   mix-blend-mode: soft-light;
+  will-change: transform, opacity;
 }
 
 .pouch-face::after {
   background: var(--foil-shine, none) 0 0 / 100% 100%;
   opacity: var(--shine-op, 0.88);
-  mask: linear-gradient(90deg, rgba(0, 0, 0, 0.45), #000 40% 60%, rgba(0, 0, 0, 0.45)) calc(var(--shine-pos, 50) * 1%) 0 / 250% 100%;
+  will-change: opacity;
+}
+
+.strip-segment .pouch-face::before,
+.strip-segment .pouch-face::after {
+  display: none;
 }
 
 /* 欧皇全闪包：黑金幻彩镀膜外袋 */
@@ -625,29 +634,6 @@ html[data-studio-light="day"] .stage-backdrop-light {
 
 .gusset-slice {
   position: absolute;
-}
-
-/* ---------- 袋口彩虹喷流 ---------- */
-.jet-anchor {
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  width: var(--pack-w);
-  height: var(--pack-h);
-  margin: calc(var(--pack-h) / -2) 0 0 calc(var(--pack-w) / -2);
-  transform-style: preserve-3d;
-  pointer-events: none;
-}
-
-.light-jet {
-  position: absolute;
-  left: 0;
-  width: 100%;
-  top: calc(10.5% - var(--pack-w) * 0.6);
-  height: calc(var(--pack-w) * 0.76);
-  overflow: visible;
-  opacity: 0;
-  transform: translateZ(-6px);
 }
 
 /* ---------- 补充包工业级烫金/丝印版式 ---------- */
@@ -845,8 +831,7 @@ html[data-studio-light="day"] .stage-backdrop-light {
   transition: scale 0.35s var(--spring-css);
 }
 
-.char-body,
-.char-drop-shadow {
+.char-body {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -854,14 +839,15 @@ html[data-studio-light="day"] .stage-backdrop-light {
   pointer-events: none;
 }
 
-.mascot-slot .char-body {
-  filter: hue-rotate(calc(var(--hue-shift, 0) * 1deg));
-}
-
 .char-drop-shadow {
-  translate: 0 4%;
-  filter: brightness(0) blur(calc(var(--pack-w) * 0.026));
-  opacity: 0.42;
+  position: absolute;
+  left: 16%;
+  right: 16%;
+  bottom: 4%;
+  height: 22%;
+  border-radius: 50%;
+  background: radial-gradient(closest-side, rgba(0, 0, 0, 0.36), rgba(0, 0, 0, 0.12) 55%, transparent);
+  pointer-events: none;
 }
 
 .rig-eye {
@@ -1006,7 +992,6 @@ html[data-studio-light="day"] .stage-backdrop-light {
   position: absolute;
   inset: 0;
   z-index: 2;
-  filter: drop-shadow(0 1.5px 1.4px rgba(0, 0, 0, 0.48));
 }
 
 .foil-lip {
@@ -1184,15 +1169,25 @@ html[data-studio-light="day"] .stage-backdrop-light {
 }
 
 .card.settled.unrevealed.rarity-secret .card-back {
-  animation: secret-back-pulse 1.5s linear infinite;
+  border-color: #ff66dc;
+  box-shadow:
+    0 0 0 1.5px #ff66dc,
+    0 0 34px 6px rgba(255, 92, 214, 0.72),
+    0 26px 42px -14px rgba(0, 0, 0, 0.72);
 }
 
-@keyframes secret-back-pulse {
+.card.settled.unrevealed.rarity-secret .card-back-crest {
+  animation: secret-crest-pulse 1.5s ease-in-out infinite;
+}
+
+@keyframes secret-crest-pulse {
   0%, 100% {
-    box-shadow: 0 0 0 1.5px #ff66dc, 0 0 34px 6px rgba(255, 92, 214, 0.82), 0 26px 42px -14px rgba(0, 0, 0, 0.75);
+    opacity: 0.85;
+    transform: scale(1);
   }
   50% {
-    box-shadow: 0 0 0 1.5px #5ce6ff, 0 0 38px 8px rgba(92, 230, 255, 0.86), 0 26px 42px -14px rgba(0, 0, 0, 0.75);
+    opacity: 1;
+    transform: scale(1.1);
   }
 }
 
@@ -1201,6 +1196,12 @@ html[data-studio-light="day"] .stage-backdrop-light {
   box-shadow:
     0 0 32px 5px var(--aura-color, rgba(255, 236, 184, 0.5)),
     inset 0 0 16px rgba(255, 255, 255, 0.55);
+}
+
+/* 未翻开时挂起卡面与立绘合成层，大幅降低出包与螺旋阶段 GPU/CPU 开销 */
+.card.unrevealed .card-face,
+.card.unrevealed .char-pop {
+  display: none;
 }
 
 /* ---------- 典藏卡正面：双斜切金属内框 + 选择性全息 + 哑光高对比铭牌 ---------- */
@@ -1390,9 +1391,8 @@ html[data-studio-light="day"] .stage-backdrop-light {
   z-index: 5;
   padding: 1.3cqw 2.5cqw;
   border-radius: 99px;
-  background: rgba(14, 16, 28, 0.8);
+  background: rgba(14, 16, 28, 0.88);
   border: 1px solid rgba(255, 232, 168, 0.55);
-  backdrop-filter: blur(4px);
   color: #fff3c4;
   font: 700 3.05cqw / 1 system-ui, sans-serif;
   letter-spacing: 0.06em;
@@ -1422,6 +1422,7 @@ html[data-studio-light="day"] .stage-backdrop-light {
 }
 
 .char-pop .char-body {
+  object-fit: contain;
   filter: drop-shadow(0 5px 8px rgba(0, 0, 0, 0.38));
 }
 
@@ -1624,9 +1625,10 @@ html[data-studio-light="day"] .gesture-hint {
   border-radius: 999px;
   background: var(--chrome-surface);
   border: 1px solid var(--chrome-border);
-  backdrop-filter: blur(20px) saturate(1.3);
-  -webkit-backdrop-filter: blur(20px) saturate(1.3);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   box-shadow: var(--chrome-shadow);
+  contain: layout style;
   transition: background-color 0.28s var(--ease-out), border-color 0.28s var(--ease-out);
 }
 
@@ -1828,7 +1830,7 @@ html[data-studio-light="day"] .pity-meter.pity-ready .console-val {
   box-shadow: 0 0 10px 2px rgba(255, 212, 84, 0.85);
 }
 
-/* ---------- 12 卡黑金丝绒典藏册弹窗 ---------- */
+/* ---------- 黑金丝绒典藏册弹窗 ---------- */
 .binder-modal {
   position: fixed;
   inset: 0;
@@ -1846,8 +1848,8 @@ html[data-studio-light="day"] .pity-meter.pity-ready .console-val {
   position: absolute;
   inset: 0;
   background: rgba(6, 7, 12, 0.72);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
 }
 
 .binder-sheet {
@@ -1945,6 +1947,7 @@ html[data-studio-light="day"] .pity-meter.pity-ready .console-val {
   overflow-y: auto;
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  grid-auto-rows: max-content;
   gap: 14px;
 }
 
@@ -1960,6 +1963,8 @@ html[data-studio-light="day"] .pity-meter.pity-ready .console-val {
   border: 1px solid rgba(255, 255, 255, 0.1);
   background: #141724;
   text-align: left;
+  content-visibility: auto;
+  contain-intrinsic-size: 160px 224px;
 }
 
 .binder-slot.unlocked {
@@ -2144,6 +2149,25 @@ html[data-studio-light="day"] .pity-meter.pity-ready .console-val {
 }
 
 @media (pointer: coarse) {
+  /* 五张卡牌共用卡背印刷纹理，中央徽章仍随稀有度和触摸发光。 */
+  .card-back {
+    background: #121629 url("../assets/mobile-cards/card-back.webp") center / 100% 100% no-repeat;
+  }
+
+  .card-back-guilloche,
+  .card-back-top,
+  .card-back-sub {
+    display: none;
+  }
+
+  /* 避免拆包时对工具栏下方不断变化的画面重复做模糊。 */
+  .utility-cluster,
+  .pull-banner,
+  .console-dock {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
   .card-edge:nth-child(-n + 2) {
     display: none;
   }
@@ -2155,7 +2179,7 @@ html[data-studio-light="day"] .pity-meter.pity-ready .console-val {
 @media (prefers-reduced-motion: reduce) {
   .pack.tearing .mascot-slot,
   .pack-aura.god-mode,
-  .card.settled.unrevealed.rarity-secret .card-back,
+  .card.settled.unrevealed.rarity-secret .card-back-crest,
   .stage.impact-ultra,
   .stage.impact-secret {
     animation: none;

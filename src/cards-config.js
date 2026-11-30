@@ -13,7 +13,7 @@ export const PACK_BRAND = {
   footerLeft: 'SERIES 01 // ARCHIVE',
   footerRight: '5 FOIL CARDS',
   microSpec: 'METALLIZED EDITION · HOLO GUARANTEED',
-  backHeadline: '12 Archival Sprites\nHolo Foil or Higher Guaranteed',
+  backHeadline: '20 Archival Sprites\nHolo Foil or Higher Guaranteed',
   backSpec: 'AUTHENTIC MYLAR FOIL PACK · LOT 2026-S01',
 };
 
@@ -43,8 +43,8 @@ export const MASCOT_CONFIG = {
   sweat: { x: 63.0, y: 34.0, width: 6.2 },
 };
 
-// 12 张完整图鉴卡池（4 Common · 3 Rare · 2 Holo · 2 Ultra · 1 Secret）
-export const CARD_POOL = [
+// 12 张原系列卡（4 Common · 3 Rare · 2 Holo · 2 Ultra · 1 Secret）
+const ARCHIVE_CARDS = [
   {
     id: 'mochi',
     name: 'Mochi',
@@ -344,3 +344,30 @@ export const CARD_POOL = [
     },
   },
 ];
+
+// 猫咪卡沿用原卡的画窗和卡框配色，首次抽到前也可在典藏册查看。
+const CAT_CARDS = [
+  ['白猫端坐', '01-white-cat-sitting.png'],
+  ['伞下白猫', '02-white-cat-under-parasol.png'],
+  ['双猫同框', '03-cat-duo-standing.png'],
+  ['双猫漫步', '04-cat-duo-midstep.png'],
+  ['黑白猫端坐', '05-tuxedo-cat-on-shelf.png'],
+  ['黑白猫侧影', '06-tuxedo-cat-side-profile.png'],
+  ['白猫垂尾', '07-white-cat-on-shelf.png'],
+  ['被窝黑白猫', '08-tuxedo-cat-in-quilt.png'],
+].map(([name, image], index, series) => ({
+  ...ARCHIVE_CARDS[index],
+  id: `cat-${index + 1}`,
+  name,
+  tag: 'CAT',
+  trait: '',
+  serial: `${String(index + 1).padStart(3, '0')}/${String(series.length).padStart(3, '0')}`,
+  character: {
+    image: `data/${image}`,
+    mobileImage: `assets/mobile-cards/${image.replace(/\.png$/, '.webp')}`,
+    rigged: false,
+  },
+  includedInBinder: true,
+}));
+
+export const CARD_POOL = [...ARCHIVE_CARDS, ...CAT_CARDS];

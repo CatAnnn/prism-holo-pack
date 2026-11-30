@@ -1,14 +1,15 @@
 <!doctype html>
-<html lang="zh-CN" data-studio-light="dark">
+<html lang="zh-CN" data-studio-light="day">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="description" content="Zero-dependency native Web tactile booster-pack tearing, procedural 3D SDF character cards, holographic shaders, and real-time Web Audio SFX.">
   <meta property="og:title" content="SimpleMkt · 典藏全息拆包互动台">
-  <meta property="og:description" content="纯原生网页全息拆包交互实验：镀铝封口物理撕裂、实时合成声效、3D 角色渲染与 12 卡典藏图鉴。">
+  <meta property="og:description" content="纯原生网页全息拆包交互实验：镀铝封口物理撕裂、实时合成声效、3D 角色渲染与 20 卡典藏图鉴。">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%230d1511'/><path d='M16 4 19.2 12.8 28 16 19.2 19.2 16 28 12.8 19.2 4 16 12.8 12.8Z' fill='%2332ad62'/></svg>">
   <title>SimpleMkt · 典藏全息拆包互动台</title>
   <link rel="stylesheet" href="src/styles.css">
+  <link rel="preload" as="image" href="assets/mobile-cards/card-back.webp" media="(pointer: coarse)" fetchpriority="low">
 </head>
 <body>
   <h1 class="sr-only">SimpleMkt 典藏全息拆包互动体验台</h1>
@@ -28,6 +29,7 @@
         width="2048"
         height="567"
         alt="SimpleMkt"
+        loading="lazy"
         decoding="async"
       >
       <img
@@ -52,7 +54,7 @@
             <path d="M10 2.4v2M10 15.6v2M2.4 10h2M15.6 10h2M4.6 4.6l1.4 1.4M14 14l1.4 1.4M15.4 4.6 14 6M6 14l-1.4 1.4"/>
           </g>
         </svg>
-        <span id="themeModeLabel">暗房聚光</span>
+        <span id="themeModeLabel">白昼展台</span>
       </button>
 
       <button class="util-btn mute-btn" id="muteBtn" type="button" aria-label="静音切换" aria-pressed="false">
@@ -87,7 +89,7 @@
         width="1920"
         height="1080"
         alt=""
-        fetchpriority="high"
+        loading="lazy"
         decoding="async"
       >
       <img
@@ -96,20 +98,17 @@
         width="1920"
         height="1080"
         alt=""
+        fetchpriority="high"
         decoding="async"
       >
       <i class="stage-vignette"></i>
     </div>
     <i class="stage-spotlight" aria-hidden="true"></i>
-    <i class="stage-grain" aria-hidden="true"></i>
     <i class="pack-aura" id="packAura" aria-hidden="true"></i>
     <i class="ground-shadow" id="groundShadow" aria-hidden="true"></i>
+    <canvas class="light-jet-canvas" id="lightJetCanvas" aria-hidden="true"></canvas>
 
     <div class="scene" id="scene">
-      <!-- 袋口内侧彩虹光流层 -->
-      <div class="jet-anchor" id="jetAnchor" aria-hidden="true">
-        <svg class="light-jet" id="lightJet" viewBox="0 0 100 76"></svg>
-      </div>
 
       <!-- 立体镀铝复合膜补充包 -->
       <div class="pack" id="pack">
@@ -141,7 +140,7 @@
           <i class="back-fin"></i>
           <div class="back-print-box">
             <b class="brand-mark back-mark" id="backLogo">PRISM</b>
-            <p class="back-blurb" id="backBlurb">12 Archival Sprites<br>Holo Foil or Higher Guaranteed</p>
+            <p class="back-blurb" id="backBlurb">20 Archival Sprites<br>Holo Foil or Higher Guaranteed</p>
             <span class="back-spec" id="backSpec">AUTHENTIC MYLAR FOIL PACK · LOT 2026-S01</span>
           </div>
           <i class="back-barcode"></i>
@@ -176,7 +175,7 @@
         </svg>
         <span class="console-meta">
           <span class="console-kicker">典藏册</span>
-          <strong class="console-val" id="binderCount">0 / 12</strong>
+          <strong class="console-val" id="binderCount">8 / 20</strong>
         </span>
         <i class="binder-bar" aria-hidden="true"><i id="binderFill"></i></i>
       </button>
@@ -215,13 +214,13 @@
     </footer>
   </div>
 
-  <!-- 12 卡黑金丝绒典藏册弹窗 -->
+  <!-- 黑金丝绒典藏册弹窗 -->
   <div class="binder-modal" id="binderModal" role="dialog" aria-modal="true" aria-labelledby="binderTitle" hidden>
     <div class="binder-backdrop" id="binderBackdrop"></div>
     <section class="binder-sheet">
       <header class="binder-head">
         <div>
-          <p class="binder-sub" id="binderStatsText">已拆 0 包 · 累计收录 0 张</p>
+          <p class="binder-sub" id="binderStatsText">已拆 0 包 · 累计抽到 0 张</p>
           <h2 class="binder-title" id="binderTitle">PRISM · Series 01 典藏卡册</h2>
         </div>
         <div class="binder-actions">

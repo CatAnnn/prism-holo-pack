@@ -21,8 +21,8 @@ const themeModeBtn = $('#themeModeBtn');
 const themeModeLabel = $('#themeModeLabel');
 const gestureHint = $('#gestureHint');
 const liveStatus = $('#liveStatus');
-const lightJet = $('#lightJet');
-const jetAnchor = $('#jetAnchor');
+const lightJetCanvas = $('#lightJetCanvas');
+const jetCtx = lightJetCanvas.getContext('2d');
 const confettiCanvas = $('#confettiCanvas');
 const ctx2d = confettiCanvas.getContext('2d');
 
@@ -66,26 +66,28 @@ muteBtn.addEventListener('click', () => {
   muteBtn.setAttribute('aria-pressed', String(nowMuted));
 });
 
-/* ---------- 舞台灯光主题切换（默认暗房聚光 / 可切换白昼展台） ---------- */
-const LIGHT_STORAGE_KEY = 'smkt-pack-lighting';
-function applyStudioLight(mode) {
-  const next = mode === 'day' ? 'day' : 'dark';
+/* ---------- 舞台灯光主题切换（默认白昼展台 / 可切换暗房聚光） ---------- */
+const LIGHT_STORAGE_KEY = 'smkt-pack-lighting-v2';
+function applyStudioLight(mode, { persist = false } = {}) {
+  const next = mode === 'dark' ? 'dark' : 'day';
   document.documentElement.dataset.studioLight = next;
   themeModeLabel.textContent = next === 'dark' ? '暗房聚光' : '白昼展台';
-  try {
-    localStorage.setItem(LIGHT_STORAGE_KEY, next);
-  } catch {}
+  if (persist) {
+    try {
+      localStorage.setItem(LIGHT_STORAGE_KEY, next);
+    } catch {}
+  }
 }
 try {
   const savedLight = localStorage.getItem(LIGHT_STORAGE_KEY);
-  applyStudioLight(savedLight === 'day' ? 'day' : 'dark');
+  applyStudioLight(savedLight === 'dark' ? 'dark' : 'day');
 } catch {
-  applyStudioLight('dark');
+  applyStudioLight('day');
 }
 themeModeBtn.addEventListener('click', () => {
   sound.call('click');
   const current = document.documentElement.dataset.studioLight;
-  applyStudioLight(current === 'dark' ? 'day' : 'dark');
+  applyStudioLight(current === 'dark' ? 'day' : 'dark', { persist: true });
 });
 
 const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -140,8 +142,12 @@ function recordCardUnlock(def, foilVariant) {
   return isNew;
 }
 
+function isBinderUnlocked(def) {
+  return def.includedInBinder || Boolean(binderState.owned[def.id]);
+}
+
 function updateHud() {
-  const unlockedCount = Object.keys(binderState.owned).length;
+  const unlockedCount = CARD_POOL.filter(isBinderUnlocked).length;
   binderCountEl.textContent = `${unlockedCount} / ${CARD_POOL.length}`;
   binderBtn.style.setProperty('--binder-pct', `${Math.round((unlockedCount / CARD_POOL.length) * 100)}%`);
 
@@ -310,9 +316,113 @@ function ouchOverlaySvg(rig) {
   </svg>`;
 }
 
+/* ---------- 图片按需空闲预解码与大图轻量化缩放缓存 ---------- */
+const MAX_CARD_TEX_DIM = 560;
+const optimizedImageCache = new Map();
+const imageWarmPromises = new Map();
+let packWarmToken = 0;
+
+function characterImageSrc(character) {
+  return (isCoarsePointer && character?.mobileImage) || character?.image;
+}
+
+function getOptimizedImageSrc(src) {
+  return optimizedImageCache.get(src) || src;
+}
+
+function warmImage(src) {
+  if (!src) return Promise.resolve();
+  if (optimizedImageCache.has(src)) return Promise.resolve(optimizedImageCache.get(src));
+  if (imageWarmPromises.has(src)) return imageWarmPromises.get(src);
+
+  const p = new Promise((resolve) => {
+    const img = new Image();
+    img.decoding = 'async';
+    img.onload = () => {
+      const done = () => {
+        const w = img.naturalWidth || 0;
+        const h = img.naturalHeight || 0;
+        if (w <= MAX_CARD_TEX_DIM && h <= MAX_CARD_TEX_DIM) {
+          optimizedImageCache.set(src, src);
+          resolve(src);
+          return;
+        }
+        try {
+          const scale = MAX_CARD_TEX_DIM / Math.max(w, h);
+          const cw = Math.max(1, Math.round(w * scale));
+          const ch = Math.max(1, Math.round(h * scale));
+          const off = document.createElement('canvas');
+          off.width = cw;
+          off.height = ch;
+          const octx = off.getContext('2d');
+          octx.imageSmoothingEnabled = true;
+          octx.imageSmoothingQuality = 'high';
+          octx.drawImage(img, 0, 0, cw, ch);
+          off.toBlob(
+            (blob) => {
+              if (blob) {
+                const url = URL.createObjectURL(blob);
+                optimizedImageCache.set(src, url);
+                resolve(url);
+              } else {
+                optimizedImageCache.set(src, src);
+                resolve(src);
+              }
+            },
+            'image/webp',
+            0.9
+          );
+        } catch {
+          optimizedImageCache.set(src, src);
+          resolve(src);
+        }
+      };
+      if (img.decode) {
+        img.decode().then(done, done);
+      } else {
+        done();
+      }
+    };
+    img.onerror = () => resolve(src);
+    img.src = src;
+  });
+
+  imageWarmPromises.set(src, p);
+  return p;
+}
+
+function schedulePackImageWarmup(entries) {
+  const token = ++packWarmToken;
+  const srcs = [...new Set(entries.flatMap((e) => [e.def.fullArtImage, characterImageSrc(e.def.character)].filter(Boolean)))];
+  let idx = 0;
+
+  const next = () => {
+    if (token !== packWarmToken || idx >= srcs.length) return;
+    const src = srcs[idx++];
+    warmImage(src).finally(() => {
+      if (token !== packWarmToken || idx >= srcs.length) return;
+      if (typeof requestIdleCallback === 'function') {
+        requestIdleCallback(next, { timeout: 300 });
+      } else {
+        setTimeout(next, 48);
+      }
+    });
+  };
+
+  // 等待入场动画落稳后再按序空闲预解码，彻底避免首屏卡顿
+  setTimeout(() => {
+    if (token !== packWarmToken) return;
+    if (typeof requestIdleCallback === 'function') {
+      requestIdleCallback(next, { timeout: 400 });
+    } else {
+      next();
+    }
+  }, prefersReducedMotion ? 50 : 760);
+}
+
 function buildRigMarkup(rig, { withShadow = false, withOuch = false, withJoy = false } = {}) {
-  const shadow = withShadow ? `<img class="char-drop-shadow" src="${rig.image}" alt="">` : '';
-  const body = `<img class="char-body" src="${rig.image}" alt="">`;
+  const shadow = withShadow ? '<i class="char-drop-shadow" aria-hidden="true"></i>' : '';
+  const body = `<img class="char-body" src="${getOptimizedImageSrc(characterImageSrc(rig))}" alt="" decoding="async">`;
   if (rig.rigged === false) return shadow + body;
 
   const eyeL = `<i class="rig-eye" style="left:${rig.eyeLeft.x}%;top:${rig.eyeLeft.y}%;width:${rig.eyeLeft.size}%">${eyeSvg()}</i>`;
@@ -332,25 +442,10 @@ function triggerBlink(eyeElements, count = 1) {
   }
 }
 
-// 装配封面吉祥物并预解码全部贴图
+// 装配封面吉祥物（仅首屏必要资源，其余贴图按需空闲预解码）
 mascotSlot.innerHTML = buildRigMarkup(MASCOT_CONFIG, { withShadow: true, withOuch: true });
 const packEyes = [...mascotSlot.querySelectorAll('.rig-eye')];
 const packPupils = [...mascotSlot.querySelectorAll('.rig-pupil')];
-
-const preloadedImages = [
-  'assets/brand/simplemkt-wordmark-reverse.png',
-  'assets/brand/simplemkt-wordmark.png',
-  'assets/brand/stage-optical-dark.webp',
-  'assets/brand/stage-optical-light.webp',
-  MASCOT_CONFIG.image,
-  ...CARD_POOL.flatMap((c) => [c.fullArtImage, c.character?.image].filter(Boolean)),
-].map((src) => {
-  const img = new Image();
-  img.src = src;
-  img.decode?.().catch(() => {});
-  return img;
-});
-void preloadedImages;
 
 /* ---------- 阻尼弹簧求解器 ---------- */
 class SpringValue {
@@ -367,7 +462,13 @@ class SpringValue {
     return this;
   }
   step(dt) {
-    this.v += (this.k * (this.to - this.x) - this.c * this.v) * dt;
+    const diff = this.to - this.x;
+    if (Math.abs(diff) < 1e-4 && Math.abs(this.v) < 1e-4) {
+      this.x = this.to;
+      this.v = 0;
+      return;
+    }
+    this.v += (this.k * diff - this.c * this.v) * dt;
     this.x += this.v * dt;
   }
 }
@@ -386,15 +487,15 @@ const mirrorPointsX = (pts) => pts.map(([x, y]) => [100 - x, y]);
 
 const gussetSlices = [];
 for (const sideSign of [-1, 1]) {
-  for (const angleDeg of [80, 60, 40, 20, 0, -20, -40, -60, -80]) {
+  for (const angleDeg of [75, 40, 0, -40, -75]) {
     const rad = (angleDeg * Math.PI) / 180;
     const depthRatio = (1 - Math.sin(rad)) / 2;
     const baseW = 4;
     const bulgeW = 5 * Math.cos(rad);
     const el = document.createElement('i');
-    const curve = Array.from({ length: 13 }, (_, i) => [
-      ((baseW + bulgeW * Math.pow(Math.sin((Math.PI * i) / 12), 0.8)) / (baseW + bulgeW)) * 100,
-      (i / 12) * 100,
+    const curve = Array.from({ length: 9 }, (_, i) => [
+      ((baseW + bulgeW * Math.pow(Math.sin((Math.PI * i) / 8), 0.8)) / (baseW + bulgeW)) * 100,
+      (i / 8) * 100,
     ]);
     const shape = [[0, 0], ...curve, [0, 100]];
     const mixTone = sideSign > 0 ? `#000 ${(10 + depthRatio * 40).toFixed(0)}%` : `#fff ${(45 * (1 - depthRatio)).toFixed(0)}%`;
@@ -410,47 +511,46 @@ for (const sideSign of [-1, 1]) {
       `background:color-mix(in srgb, var(--pack-color), ${mixTone});`;
 
     pack.insertBefore(el, tearFlap);
-    gussetSlices.push({ el, sideSign, defaultTop: topInset });
+    gussetSlices.push({ el, sideSign, defaultTop: topInset, torn: false });
   }
 }
 
-/* ---------- 封口随机反光折痕与底部褶皱阴影 ---------- */
+/* ---------- 封口随机反光折痕与底部褶皱阴影（零 SVG 模糊滤镜） ---------- */
 const inlineSvgUrl = (inner) =>
   `url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100' preserveAspectRatio='none'>${inner}</svg>")`;
 
 function randomizeFoilShading(styleTarget) {
-  const fmt = (n) => n.toFixed(2);
+  const fmt = (n) => n.toFixed(1);
   let streaks = '';
   for (let x = 0; x < 100; ) {
-    const w = rand(0.5, 2.5);
-    streaks += `<rect x='${fmt(x)}' y='6.8' width='${fmt(w)}' height='${fmt(rand(3.2, 8.4))}' fill='url(%23g)' fill-opacity='${fmt(rand(0.08, 0.42))}'/>`;
-    x += w + rand(0, 1.4);
+    const w = rand(0.9, 2.8);
+    streaks += `<rect x='${fmt(x)}' y='6.8' width='${fmt(w)}' height='${fmt(rand(3.2, 8.2))}' fill='url(%23g)' fill-opacity='${rand(0.08, 0.34).toFixed(2)}'/>`;
+    x += w + rand(0.6, 2.0);
   }
   let foldPath = 'M0 93.2V91.6';
   for (let x = 0; x < 100; ) {
-    const w = rand(2.5, 6.8);
+    const w = rand(3.2, 7.6);
     const peak = x + w * rand(0.35, 0.65);
     x = Math.min(100, x + w);
-    foldPath += `Q${fmt(peak)} ${fmt(rand(86.6, 90.0))} ${fmt(x)} ${fmt(rand(91.1, 91.7))}`;
+    foldPath += `Q${fmt(peak)} ${fmt(rand(86.8, 90.0))} ${fmt(x)} ${fmt(rand(91.1, 91.7))}`;
   }
 
   styleTarget.setProperty(
     '--foil-shine',
     inlineSvgUrl(
-      `<linearGradient id='g' x2='0' y2='1'><stop stop-color='%23fff' stop-opacity='.72'/><stop offset='1' stop-color='%23fff' stop-opacity='0'/></linearGradient>` +
-      `<filter id='b'><feGaussianBlur stdDeviation='.28 .5'/></filter><g filter='url(%23b)'>${streaks}</g>`
+      `<linearGradient id='g' x2='0' y2='1'><stop stop-color='%23fff' stop-opacity='.62'/><stop offset='1' stop-color='%23fff' stop-opacity='0'/></linearGradient>${streaks}`
     )
   );
   styleTarget.setProperty(
     '--foil-shade',
-    inlineSvgUrl(`<filter id='b'><feGaussianBlur stdDeviation='.35 .24'/></filter><path d='${foldPath}V93.2Z' fill-opacity='.11' filter='url(%23b)'/>`)
+    inlineSvgUrl(`<path d='${foldPath}V93.2Z' fill-opacity='.09'/>`)
   );
 }
 
-/* ---------- 96 段可偏折锯齿撕裂几何 + 12 段卷曲封条 ---------- */
+/* ---------- 36 段可偏折锯齿撕裂几何 + 8 段卷曲封条 ---------- */
 const TEAR_BASE_Y = 10.6;
-const TEAR_SEGMENTS = 96;
-const STRIP_SLICES = isCoarsePointer ? 8 : 12;
+const TEAR_SEGMENTS = 36;
+const STRIP_SLICES = isCoarsePointer ? 6 : 8;
 const TEAR_MIN_Y = 8.0;
 const TEAR_MAX_Y = 19.5;
 
@@ -575,16 +675,37 @@ let pointerShakeEnergy = 0;
 let sparkCarry = 0;
 let packWidth = 280;
 let packHeight = 406;
+let viewportW = window.innerWidth;
+let viewportH = window.innerHeight;
+let confettiDpr = 1;
+let jetDpr = 1;
+let lastClipP = -1;
+let jetCanvasDirty = false;
+let lastGlintX = '';
+let lastGlintOp = '';
+let lastShineOp = '';
+let lastPupilX = 9999;
+let lastPupilY = 9999;
+let lastGroundShadowCss = '';
+let lastGroundShadowOp = '';
 
 function measureStage() {
+  viewportW = window.innerWidth || 1280;
+  viewportH = window.innerHeight || 720;
   packWidth = pack.offsetWidth || 280;
   packHeight = pack.offsetHeight || 406;
-  const dpr = Math.min(isCoarsePointer ? 1.5 : 2, window.devicePixelRatio || 1);
-  confettiCanvas.width = Math.floor(window.innerWidth * dpr);
-  confettiCanvas.height = Math.floor(window.innerHeight * dpr);
+  // 触屏端限制全屏特效画布的像素密度，降低拆包时的重绘开销。
+  confettiDpr = Math.min(isCoarsePointer ? 1 : 1.5, window.devicePixelRatio || 1);
+  jetDpr = Math.min(isCoarsePointer ? 1 : 1.25, window.devicePixelRatio || 1);
+  confettiCanvas.width = Math.floor(viewportW * confettiDpr);
+  confettiCanvas.height = Math.floor(viewportH * confettiDpr);
+  lightJetCanvas.width = Math.floor(viewportW * jetDpr);
+  lightJetCanvas.height = Math.floor(viewportH * jetDpr);
+  jetCanvasDirty = true;
 }
 
 function updateTearClips(p) {
+  lastClipP = p;
   const d = tearState.dir;
   const tipX = d > 0 ? p * 100 : 100 - p * 100;
   const tipY = tearYAt(tipX);
@@ -597,12 +718,16 @@ function updateTearClips(p) {
       : [[0, 0], [tipX, 0], [tipX, tipY], ...tornPart, [100, 100], [0, 100]];
 
   pouchFaces[0].style.clipPath = polyFromPoints(bodyPoly);
-  pouchFaces[1].style.clipPath = polyFromPoints(mirrorPointsX(bodyPoly));
+  if (p >= 0.99 || Math.abs(packPose.ry.x) > 75) {
+    pouchFaces[1].style.clipPath = polyFromPoints(mirrorPointsX(bodyPoly));
+  }
   bodyLip.style.clipPath = polyFromPoints(buildLipBand(d > 0 ? [...tornPart, tipVert] : [tipVert, ...tornPart], 1));
 
   for (const g of gussetSlices) {
+    if (g.torn) continue;
     const edgeX = g.sideSign > 0 ? 100 : 0;
     if (d > 0 ? edgeX <= tipX : edgeX >= tipX) {
+      g.torn = true;
       g.el.style.top = Math.max(g.defaultTop, tearYAt(edgeX) + 1.4).toFixed(2) + '%';
     }
   }
@@ -655,20 +780,16 @@ function updateTearClips(p) {
   }
 }
 
-/* ---------- 袋口 32 道矢量彩虹流光 ---------- */
+/* ---------- 袋口高性能 Canvas 2D 彩虹流光（零 SVG 模糊滤镜与 DOM 路径重排） ---------- */
 const RAINBOW_PALETTE = ['#ff3d6e', '#ff8a3d', '#ffd34d', '#4fd9a0', '#4fb2ff', '#8b6cff', '#ff5cc8'];
-const RIBBON_COUNT = 32;
+const RIBBON_COUNT = isCoarsePointer ? RAINBOW_PALETTE.length : 18;
 const JET_ORIGIN_Y = 107.5;
-const JET_SPAN = 1500;
 const JET_TIP = 36;
-const JET_STEP = isCoarsePointer ? 3.5 : 2.5;
+const JET_SAMPLES = isCoarsePointer ? 5 : 11;
 
 let jetEdges = [];
 let jetRibbons = [];
 let jetMotes = [];
-let bandPaths = [];
-let seamPaths = [];
-let fadeStops = [];
 let jetReach = 0;
 let jetDrained = false;
 let jetStartY = 62.5;
@@ -680,86 +801,68 @@ const lightenHex = (hex, ratio) =>
     .map((i) => Math.round(parseInt(hex.slice(i, i + 2), 16) * (1 - ratio) + 255 * ratio).toString(16).padStart(2, '0'))
     .join('');
 
+function clearLightJet() {
+  if (!jetCanvasDirty) return;
+  jetCtx.setTransform(1, 0, 0, 1, 0, 0);
+  jetCtx.clearRect(0, 0, lightJetCanvas.width, lightJetCanvas.height);
+  jetCanvasDirty = false;
+}
+
 function initLightJet() {
   const colorOffset = Math.floor(rand(0, 7));
   const unit = packWidth / 100;
   jetStartY = 62.5 + (((TEAR_MAX_Y - TEAR_BASE_Y) / 100) * packHeight) / unit;
   jetRadius0 = JET_ORIGIN_Y - jetStartY;
+  jetDrained = false;
 
   jetEdges = Array.from({ length: RIBBON_COUNT + 1 }, (_, j) => {
-    const ox = 3 + (94 * j) / RIBBON_COUNT;
+    const ox = 4 + (92 * j) / RIBBON_COUNT;
     const x = 50 + ((ox - 50) * jetRadius0) / 45;
     const angle = Math.atan2(x - 50, jetRadius0) + rand(-0.012, 0.012);
-    return { ox, x, ux: Math.sin(angle), uy: -Math.cos(angle), phase: j * 0.35 + rand(-0.1, 0.1), r: Math.hypot(x - 50, jetRadius0) };
+    return { ox, x, ux: Math.sin(angle), uy: -Math.cos(angle), phase: j * 0.48 + rand(-0.1, 0.1), r: Math.hypot(x - 50, jetRadius0) };
   });
 
   jetRibbons = Array.from({ length: RIBBON_COUNT }, (_, j) => {
     const r = (jetEdges[j].r + jetEdges[j + 1].r) / 2;
+    const color = RAINBOW_PALETTE[(j + colorOffset) % 7];
     return {
       midX: (jetEdges[j].ox + jetEdges[j + 1].ox) / 2,
-      gradX: (jetEdges[j].x + jetEdges[j + 1].x) / 2,
       r,
       maxLen: 0,
-      color: RAINBOW_PALETTE[(j + colorOffset) % 7],
+      color,
+      hotColor: lightenHex(color, 0.68),
       active: false,
       len: 0,
       growth: new SpringValue(0, 0.4, prefersReducedMotion ? 0 : 0.3),
     };
   });
 
-  lightJet.innerHTML = `<defs>
-    <radialGradient id="jetMote"><stop offset=".2" stop-color="#fff"/><stop offset=".45" stop-color="#fff" stop-opacity=".55"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
-    ${jetRibbons
-      .map((b, j) => {
-        const ux = (jetEdges[j].ux + jetEdges[j + 1].ux) / 2;
-        const uy = (jetEdges[j].uy + jetEdges[j + 1].uy) / 2;
-        const hotDist = 26 + jetStartY - 62.5;
-        return `<linearGradient id="jb${j}" gradientUnits="userSpaceOnUse" x1="${b.gradX.toFixed(2)}" y1="${jetStartY}" x2="${(b.gradX + ux * hotDist).toFixed(2)}" y2="${(jetStartY + uy * hotDist).toFixed(2)}"><stop stop-color="${lightenHex(b.color, 0.7)}"/><stop offset="1" stop-color="${b.color}"/></linearGradient>`;
-      })
-      .join('')}
-    <radialGradient id="jetFadeGrad" gradientUnits="userSpaceOnUse" cx="50" cy="${jetStartY + jetRadius0}" r="${JET_SPAN}">
-      <stop stop-color="#fff" stop-opacity="0"/><stop stop-color="#fff"/><stop stop-color="#fff"/><stop stop-color="#fff" stop-opacity="0"/>
-    </radialGradient>
-    <mask id="jetFadeMask" maskUnits="userSpaceOnUse"><rect fill="url(#jetFadeGrad)"/></mask>
-    <filter id="jetBloom" filterUnits="userSpaceOnUse"><feGaussianBlur stdDeviation="2.4"/><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter>
-  </defs>
-  <g${isCoarsePointer ? '' : ' filter="url(#jetBloom)"'}>
-    <g${isCoarsePointer ? '' : ' mask="url(#jetFadeMask)"'}>
-      ${jetRibbons.map((_, j) => `<path class="jet-band" fill="url(#jb${j})"/>`).join('')}
-      ${isCoarsePointer ? '' : `<g fill="none" stroke="#fff" stroke-opacity=".68" stroke-width=".4">${'<path class="jet-seam"/>'.repeat(RIBBON_COUNT + 1)}</g>`}
-      ${'<circle class="jet-spark" fill="url(#jetMote)"/>'.repeat(10)}
-    </g>
-  </g>`;
-
-  bandPaths = [...lightJet.querySelectorAll('.jet-band')];
-  seamPaths = [...lightJet.querySelectorAll('.jet-seam')];
-  fadeStops = [...lightJet.querySelectorAll('#jetFadeGrad stop')];
-  jetMotes = [...lightJet.querySelectorAll('.jet-spark')].map((el) => ({
-    el,
+  jetMotes = Array.from({ length: 10 }, () => ({
     bandIdx: -1,
     u: Math.random(),
     v: rand(0.2, 0.8),
-    speed: rand(0.3, 0.5),
+    speed: rand(0.32, 0.54),
     radius: rand(1.6, 3.0),
   }));
 
   fitLightJetBounds();
+  clearLightJet();
 }
 
 function fitLightJetBounds() {
   const unit = packWidth / 100;
-  const topRoom = 2.5 + (window.innerHeight / 2 - packHeight * (0.5 - TEAR_BASE_Y / 100)) / unit;
-  const halfSpanW = Math.min(window.innerWidth / 2 / unit, topRoom * 1.2 + 60) + 20;
+  const topRoom = 2.5 + (viewportH / 2 - packHeight * (0.5 - TEAR_BASE_Y / 100)) / unit;
   jetReach = prefersReducedMotion ? 45 + topRoom * 0.6 : (45 + topRoom) * Math.hypot(47 / 45, 1) + JET_TIP + 20;
   for (const b of jetRibbons) b.maxLen = jetReach - b.r;
-
-  const bbox = { x: 50 - halfSpanW, y: 32.5 - topRoom, width: 2 * halfSpanW, height: topRoom + 60 };
-  for (const el of lightJet.querySelectorAll('#jetFadeMask, #jetFadeMask rect, #jetBloom')) {
-    for (const [k, val] of Object.entries(bbox)) el.setAttribute(k, val.toFixed(1));
-  }
 }
 
 function stepLightJet(dt) {
+  const alpha = jetGlowSpring.x;
+  if (alpha <= 0.003 && !jetGlowSpring.to) {
+    clearLightJet();
+    return;
+  }
+
   const animT = prefersReducedMotion ? 0 : clockSec;
   const tipX = tearState.dir > 0 ? tearState.p.x * 100 : 100 - tearState.p.x * 100;
   const sway = Math.sin(animT * 0.9) * 1.5;
@@ -767,26 +870,45 @@ function stepLightJet(dt) {
   const elapsed = clockSec - openedAtSec;
   const unit = packWidth / 100;
   const rzRad = (jetAnchorFrozen.rz * Math.PI) / 180;
-  const screenRoof = 60 + ((-window.innerHeight / 2 - jetAnchorFrozen.y) / Math.cos(rzRad) + packHeight * (0.5 - TEAR_BASE_Y / 100)) / unit;
+  const screenRoof = 60 + ((-viewportH / 2 - jetAnchorFrozen.y) / Math.cos(rzRad) + packHeight * (0.5 - TEAR_BASE_Y / 100)) / unit;
 
   const fullThrow = ((jetStartY + jetRadius0 - screenRoof) * jetRibbons[0].r) / jetRadius0 + JET_TIP + 20;
   const farDist = released ? jetReach + (fullThrow - jetReach) * (1 - Math.pow(1 - Math.min(1, elapsed / 0.5), 2)) : jetReach;
   const tailDist = jetRadius0 - 5 + (released ? (fullThrow + 21 - jetRadius0) * Math.pow(clamp((elapsed - 0.35) / 0.55, 0, 1), 2) : 0);
   const waveCarry = released ? (45 * elapsed * elapsed) / (elapsed + 0.25) : 0;
 
+  let anyVisible = false;
   for (const b of jetRibbons) {
     if (stageState === 'idle' && tearState.p.x > 0 && (tearState.dir > 0 ? b.midX < tipX : b.midX > tipX)) {
       b.active = true;
     }
     b.growth.to = b.active ? 1 : 0;
     b.len = b.maxLen * Math.max(0, b.growth.x) + farDist - jetReach;
+    if (b.len > 1) anyVisible = true;
   }
 
-  if (!isCoarsePointer) {
-    [tailDist - 16, tailDist, farDist - JET_TIP, farDist].forEach((val, idx) => {
-      fadeStops[idx]?.setAttribute('offset', clamp(Math.min(val, farDist) / JET_SPAN, 0, 1).toFixed(4));
-    });
+  jetDrained = released && elapsed > 0.92;
+  if (!anyVisible || jetDrained) {
+    clearLightJet();
+    return;
   }
+
+  const isDay = document.documentElement.dataset.studioLight === 'day';
+  const anchorX = viewportW / 2 + packPose.x.x;
+  const anchorY = viewportH / 2 + jetAnchorFrozen.y;
+  const mouthOffsetY = packHeight * (TEAR_BASE_Y / 100 - 0.5) - packWidth * 0.6;
+  const sqX = 1 + 0.03 * jetAnchorFrozen.sq;
+  const sqY = 1 - 0.06 * jetAnchorFrozen.sq;
+
+  jetCtx.setTransform(1, 0, 0, 1, 0, 0);
+  jetCtx.clearRect(0, 0, lightJetCanvas.width, lightJetCanvas.height);
+
+  jetCtx.save();
+  jetCtx.scale(jetDpr, jetDpr);
+  jetCtx.translate(anchorX, anchorY);
+  jetCtx.rotate(rzRad);
+  jetCtx.scale(sqX * unit, sqY * unit);
+  jetCtx.translate(-50, mouthOffsetY / unit);
 
   const pointAlongEdge = (edgeIdx, dist) => {
     const e = jetEdges[edgeIdx];
@@ -795,61 +917,91 @@ function stepLightJet(dt) {
     return [e.x + e.ux * dist - e.uy * wave, jetStartY + e.uy * dist + e.ux * wave];
   };
 
-  const leadPad = isCoarsePointer ? 0 : 20;
-  const maxSide = window.innerWidth / 2 / unit + 14;
-  const snap = (n) => Math.round(n * 20) / 20;
-
-  const sampledEdges = jetEdges.map((e, j) => {
-    const stopLimit = Math.min((jetStartY - screenRoof) / -e.uy, (maxSide - Math.abs(e.x - 50)) / Math.abs(e.ux)) + 24;
-    const len = Math.min(Math.max(jetRibbons[j - 1]?.len || 0, jetRibbons[j]?.len || 0), stopLimit);
-    const iStart = Math.max(0, Math.floor((tailDist - leadPad - e.r) / JET_STEP));
-    const pts = [];
-    if (len > iStart * JET_STEP) {
-      for (let i = iStart; ; i++) {
-        const d = Math.min(i * JET_STEP, len);
-        const [px, py] = pointAlongEdge(j, d);
-        pts.push(`${snap(px)} ${snap(py)}`);
-        if (d >= len) break;
-      }
-    }
-    return { iStart, pts };
-  });
-
-  const slicePts = (edgeObj, len) => edgeObj.pts.slice(0, Math.max(0, Math.ceil(len / JET_STEP) - edgeObj.iStart + 1));
-
-  jetRibbons.forEach((b, j) => {
-    const leftPts = slicePts(sampledEdges[j], b.len);
-    const rightPts = slicePts(sampledEdges[j + 1], b.len);
-    bandPaths[j].setAttribute('d', leftPts.length > 1 && rightPts.length > 1 ? `M${leftPts.join('L')}L${rightPts.slice().reverse().join('L')}Z` : '');
-  });
-
-  seamPaths.forEach((el, j) => {
-    el.setAttribute('d', sampledEdges[j].pts.length > 1 ? `M${sampledEdges[j].pts.join('L')}` : '');
-  });
-
-  jetDrained = released && elapsed > 0.92;
-
-  const activeIndices = jetRibbons.flatMap((b, j) => (b.active ? [j] : []));
-  for (const m of jetMotes) {
-    if (!prefersReducedMotion) m.u += dt * m.speed;
-    if (m.u > 1 || !jetRibbons[m.bandIdx]?.active) {
-      if (m.u > 1) m.u -= 1;
-      if (!activeIndices.length) {
-        m.el.setAttribute('opacity', '0');
-        continue;
-      }
-      m.bandIdx = activeIndices[Math.floor(rand(0, activeIndices.length))];
-    }
-    const len = jetRibbons[m.bandIdx].len;
-    const d0 = Math.max(0, tailDist - jetEdges[m.bandIdx].r);
-    const dist = d0 + m.u * (len - d0);
-    const [x1, y1] = pointAlongEdge(m.bandIdx, dist);
-    const [x2, y2] = pointAlongEdge(m.bandIdx + 1, dist);
-    m.el.setAttribute('cx', (x1 + (x2 - x1) * m.v).toFixed(2));
-    m.el.setAttribute('cy', (y1 + (y2 - y1) * m.v).toFixed(2));
-    m.el.setAttribute('r', (m.radius * (0.6 + m.u * 0.7)).toFixed(2));
-    m.el.setAttribute('opacity', (Math.sin(Math.PI * m.u) * Math.min(1, len / 20)).toFixed(2));
+  // 柔和袋口光晕底色（替代高开销 SVG feGaussianBlur）
+  const releaseFade = released ? clamp(1 - (elapsed - 0.35) / 0.55, 0, 1) : 1;
+  if (releaseFade > 0.02) {
+    const glowGrad = jetCtx.createRadialGradient(50, jetStartY - 8, 4, 50, jetStartY - 14, 72);
+    glowGrad.addColorStop(0, isDay ? 'rgba(255, 224, 130, 0.42)' : 'rgba(255, 255, 255, 0.48)');
+    glowGrad.addColorStop(0.45, isDay ? 'rgba(110, 200, 255, 0.22)' : 'rgba(120, 210, 255, 0.25)');
+    glowGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+    jetCtx.globalAlpha = alpha * releaseFade;
+    jetCtx.fillStyle = glowGrad;
+    jetCtx.beginPath();
+    jetCtx.arc(50, jetStartY - 14, 72, 0, Math.PI * 2);
+    jetCtx.fill();
   }
+
+  jetCtx.globalCompositeOperation = isDay ? 'source-over' : 'screen';
+  const baseOpacity = alpha * (isDay ? 0.72 : 0.84);
+
+  for (let j = 0; j < RIBBON_COUNT; j++) {
+    const b = jetRibbons[j];
+    const d0 = Math.max(0, tailDist - b.r);
+    const d1 = Math.min(b.len, farDist - b.r + 12);
+    if (d1 - d0 <= 1.5) continue;
+
+    const leftPts = [];
+    const rightPts = [];
+    for (let s = 0; s <= JET_SAMPLES; s++) {
+      const dist = d0 + ((d1 - d0) * s) / JET_SAMPLES;
+      leftPts.push(pointAlongEdge(j, dist));
+      rightPts.push(pointAlongEdge(j + 1, dist));
+    }
+
+    const startMidX = (leftPts[0][0] + rightPts[0][0]) * 0.5;
+    const startMidY = (leftPts[0][1] + rightPts[0][1]) * 0.5;
+    const endMidX = (leftPts[JET_SAMPLES][0] + rightPts[JET_SAMPLES][0]) * 0.5;
+    const endMidY = (leftPts[JET_SAMPLES][1] + rightPts[JET_SAMPLES][1]) * 0.5;
+
+    const grad = jetCtx.createLinearGradient(startMidX, startMidY, endMidX, endMidY);
+    grad.addColorStop(0, b.hotColor);
+    grad.addColorStop(0.24, b.color);
+    grad.addColorStop(0.82, b.color);
+    grad.addColorStop(1, 'rgba(255,255,255,0)');
+
+    jetCtx.beginPath();
+    jetCtx.moveTo(leftPts[0][0], leftPts[0][1]);
+    for (let s = 1; s <= JET_SAMPLES; s++) jetCtx.lineTo(leftPts[s][0], leftPts[s][1]);
+    for (let s = JET_SAMPLES; s >= 0; s--) jetCtx.lineTo(rightPts[s][0], rightPts[s][1]);
+    jetCtx.closePath();
+
+    jetCtx.globalAlpha = baseOpacity * clamp((d1 - d0) / 18, 0, 1);
+    jetCtx.fillStyle = grad;
+    jetCtx.fill();
+  }
+
+  // 上升星芒微粒
+  const activeIndices = [];
+  for (let j = 0; j < RIBBON_COUNT; j++) {
+    if (jetRibbons[j].active) activeIndices.push(j);
+  }
+  if (activeIndices.length) {
+    jetCtx.fillStyle = '#ffffff';
+    for (const m of jetMotes) {
+      if (!prefersReducedMotion) m.u += dt * m.speed;
+      if (m.u > 1 || !jetRibbons[m.bandIdx]?.active) {
+        if (m.u > 1) m.u -= 1;
+        m.bandIdx = activeIndices[Math.floor(rand(0, activeIndices.length))];
+      }
+      const b = jetRibbons[m.bandIdx];
+      const d0 = Math.max(0, tailDist - b.r);
+      const d1 = b.len;
+      if (d1 <= d0 + 2) continue;
+      const dist = d0 + m.u * (d1 - d0);
+      const [x1, y1] = pointAlongEdge(m.bandIdx, dist);
+      const [x2, y2] = pointAlongEdge(m.bandIdx + 1, dist);
+      const mx = x1 + (x2 - x1) * m.v;
+      const my = y1 + (y2 - y1) * m.v;
+      const rad = m.radius * (0.6 + m.u * 0.7);
+      jetCtx.globalAlpha = alpha * Math.sin(Math.PI * m.u) * Math.min(1, (d1 - d0) / 20) * 0.9;
+      jetCtx.beginPath();
+      jetCtx.arc(mx, my, rad, 0, Math.PI * 2);
+      jetCtx.fill();
+    }
+  }
+
+  jetCtx.restore();
+  jetCanvasDirty = true;
 }
 
 /* ---------- Canvas 2D 纸屑、撕口火花与翻牌冲击波 ---------- */
@@ -862,15 +1014,15 @@ const STAR_SPARK_PATH = new Path2D('M0-7 1.4-1.4 7 0 1.4 1.4 0 7-1.4 1.4-7 0-1.4
 function stageToScreen(x, y, z = 0) {
   const persp = 1400 / Math.max(200, 1400 - z);
   return [
-    window.innerWidth / 2 + x * persp,
-    window.innerHeight * 0.4 + (window.innerHeight * 0.1 + y) * persp,
+    viewportW / 2 + x * persp,
+    viewportH * 0.4 + (viewportH * 0.1 + y) * persp,
     persp,
   ];
 }
 
 function preloadConfettiPool(isGodPack = false) {
   confettiBits = [];
-  const count = isCoarsePointer ? 120 : isGodPack ? 260 : 210;
+  const count = isCoarsePointer ? 44 : isGodPack ? 175 : 135;
   const colors = isGodPack
     ? ['#ffd454', '#fff4b8', '#ff66dc', '#5ce6ff', '#a288ff', '#ffffff']
     : [...RAINBOW_PALETTE, '#ffffff'];
@@ -894,6 +1046,7 @@ function packLocalToStage(lx, ly, lz) {
 }
 
 function launchConfetti() {
+  const immediateCount = isCoarsePointer ? 24 : 48;
   confettiBits.forEach((bit, i) => {
     if (bit.age !== undefined) return;
     const lx = rand(6, 94);
@@ -913,7 +1066,7 @@ function launchConfetti() {
       driftX: Math.sign(lx - 50) * rand(-180, 880),
       scale: rand(0.9, 1.85),
       phase: rand(0, Math.PI * 2),
-      age: i < 48 ? 0 : -rand(0, 0.22),
+      age: i < immediateCount ? 0 : -rand(0, 0.22),
       x: 0,
       y: 0,
       z: 0,
@@ -999,12 +1152,14 @@ function spawnFlipBurst(cardObj) {
 }
 
 function triggerStageImpact(rarity) {
-  if (prefersReducedMotion) return;
+  // 触屏保留卡牌周围的冲击波，避免整座三维舞台参与震动合成。
+  if (prefersReducedMotion || isCoarsePointer) return;
   const cls = rarity === 'secret' ? 'impact-secret' : rarity === 'ultra' ? 'impact-ultra' : '';
   if (!cls) return;
   stageEl.classList.remove('impact-ultra', 'impact-secret');
-  void stageEl.offsetWidth;
-  stageEl.classList.add(cls);
+  requestAnimationFrame(() => {
+    stageEl.classList.add(cls);
+  });
 }
 
 /* ---------- 摇一摇验包（拆封前透视最高稀有度气息） ---------- */
@@ -1103,7 +1258,7 @@ function buildCardMarkup(cardDef, { foilVariant = null, showNew = false } = {}) 
     return (
       edges +
       back +
-      `<div class="card-face">${newHtml}${stampHtml}<img class="card-full-art" src="${cardDef.fullArtImage}" alt="${cardDef.name}">` +
+      `<div class="card-face">${newHtml}${stampHtml}<img class="card-full-art" src="${getOptimizedImageSrc(cardDef.fullArtImage)}" alt="${cardDef.name}" decoding="async">` +
       `<i class="foil-holo"></i><i class="foil-glare"></i><i class="foil-clearcoat"></i></div>`
     );
   }
@@ -1136,9 +1291,9 @@ function buildCardMarkup(cardDef, { foilVariant = null, showNew = false } = {}) 
 function computeFanSlot(cardObj) {
   const total = cards.length || 5;
   const offsetIdx = cardObj.slot - (total - 1) / 2;
-  const baseW = cardObj.el.offsetWidth || packWidth * 0.84;
-  const vw = window.innerWidth;
-  const vh = window.innerHeight;
+  const baseW = packWidth * 0.84;
+  const vw = viewportW;
+  const vh = viewportH;
 
   if (vh > vw * 1.15) {
     const targetW = Math.min((vw - 34) / 2, (vh - 170) / 2.72 / 1.4, baseW);
@@ -1285,6 +1440,10 @@ function spawnPackCards() {
       hx: 0.5,
       hy: 0.5,
       touchHoldUntil: 0,
+      lastZIndex: String(entries.length - idx),
+      lastPx: -999,
+      lastPy: -999,
+      lastHyp: -999,
       flip: new SpringValue(180, 0.46, 0.24),
       pose: createSpringGroup(
         {
@@ -1300,6 +1459,16 @@ function spawnPackCards() {
         0.22
       ),
     };
+    cardObj.springList = [
+      cardObj.pose.x,
+      cardObj.pose.y,
+      cardObj.pose.z,
+      cardObj.pose.rx,
+      cardObj.pose.ry,
+      cardObj.pose.rz,
+      cardObj.pose.s,
+      cardObj.flip,
+    ];
 
     el.addEventListener('focus', () => {
       cardObj.kbFocused = el.matches(':focus-visible');
@@ -1389,9 +1558,9 @@ function stepCardOrbit(c) {
   const angle = c.endAngle + (1 - easeTurn) * (c.ringAngle - c.endAngle + Math.PI * 2.5);
   const sinA = Math.sin(angle);
   const cosA = Math.cos(angle);
-  const radiusX = Math.min(window.innerWidth * 0.33, 430);
+  const radiusX = Math.min(viewportW * 0.33, 430);
   const decelY = c.startY + (c.ejectVy / 9) * (1 - Math.exp(-9 * Math.max(0, clockSec - c.orbitStart)));
-  const centerY = decelY + (-window.innerHeight * 0.025 - decelY) * smoothStep(0, 0.42, u);
+  const centerY = decelY + (-viewportH * 0.025 - decelY) * smoothStep(0, 0.42, u);
 
   p.x.x = c.startX * (1 - blendFan) + f.x * blendFan + cosA * radiusX * ringWeight;
   p.y.x = centerY * (1 - blendFan) + f.y * blendFan + sinA * radiusX * 0.2 * ringWeight;
@@ -1413,16 +1582,16 @@ function hitTestHoveredCard() {
   if (showcaseCard) {
     const cardW = packWidth * 0.84 * 1.35;
     const cardH = cardW * 1.4;
-    showcaseCard.hx = clamp((pointer.x - window.innerWidth / 2) / cardW + 0.5, 0, 1);
-    showcaseCard.hy = clamp((pointer.y - window.innerHeight * 0.46) / cardH + 0.5, 0, 1);
+    showcaseCard.hx = clamp((pointer.x - viewportW / 2) / cardW + 0.5, 0, 1);
+    showcaseCard.hy = clamp((pointer.y - viewportH * 0.46) / cardH + 0.5, 0, 1);
     return showcaseCard;
   }
 
   if (zoomedCard) {
     const cardW = packWidth * 0.84 * 1.38;
     const cardH = cardW * 1.4;
-    const hx = (pointer.x - window.innerWidth / 2) / cardW + 0.5;
-    const hy = (pointer.y - window.innerHeight * 0.46) / cardH + 0.5;
+    const hx = (pointer.x - viewportW / 2) / cardW + 0.5;
+    const hy = (pointer.y - viewportH * 0.46) / cardH + 0.5;
     zoomedCard.hx = clamp(hx, 0, 1);
     zoomedCard.hy = clamp(hy, 0, 1);
     return zoomedCard;
@@ -1438,8 +1607,8 @@ function hitTestHoveredCard() {
     const sin = Math.sin(rad);
     const w = packWidth * 0.84 * f.s * persp;
     const h = w * 1.4;
-    const dx = pointer.x - (window.innerWidth / 2 + f.x * persp);
-    const dy = pointer.y - (window.innerHeight * 0.4 + (window.innerHeight * 0.1 + f.y) * persp);
+    const dx = pointer.x - (viewportW / 2 + f.x * persp);
+    const dy = pointer.y - (viewportH * 0.4 + (viewportH * 0.1 + f.y) * persp);
     const hx = (dx * cos + dy * sin) / w + 0.5;
     const hy = (dy * cos - dx * sin) / h + 0.5;
     if (hx >= 0 && hx <= 1 && hy >= 0 && hy <= 1 && (!picked || f.z >= picked.fan.z)) {
@@ -1472,8 +1641,12 @@ function spawnShowcaseCard(def, foilLabel = null) {
     faceEl: el.querySelector('.card-face'),
     hx: 0.5,
     hy: 0.5,
+    lastPx: -999,
+    lastPy: -999,
+    lastHyp: -999,
     pose: createSpringGroup({ x: 0, y: 24, z: 60, rx: 0, ry: -24, rz: 0, s: 0.85 }, 0.48, 0.24),
   };
+  showcaseCard.springList = Object.values(showcaseCard.pose);
   showcaseCard.pose.y.to = -window.innerHeight * 0.03;
   showcaseCard.pose.z.to = 270;
   showcaseCard.pose.ry.to = 0;
@@ -1493,15 +1666,15 @@ function dismissShowcaseCard() {
 }
 
 function renderBinderGrid() {
-  const unlockedCount = Object.keys(binderState.owned).length;
+  const unlockedCount = CARD_POOL.filter(isBinderUnlocked).length;
   const totalCards = Object.values(binderState.owned).reduce((sum, rec) => sum + rec.count, 0);
-  binderStatsText.textContent = `图鉴进度 ${unlockedCount} / ${CARD_POOL.length} · 已拆 ${binderState.packsOpened} 包 · 累计收录 ${totalCards} 张`;
+  binderStatsText.textContent = `图鉴进度 ${unlockedCount} / ${CARD_POOL.length} · 已拆 ${binderState.packsOpened} 包 · 累计抽到 ${totalCards} 张`;
 
   binderGrid.innerHTML = CARD_POOL.map((def) => {
     const rec = binderState.owned[def.id];
-    const unlocked = Boolean(rec);
-    const foilTag = unlocked && rec.foils?.length ? `<span class="binder-foil-pill">${rec.foils[0]}</span>` : '';
-    const countTag = unlocked ? `<span class="binder-count-pill">x${rec.count}</span>` : '';
+    const unlocked = isBinderUnlocked(def);
+    const foilTag = rec?.foils?.length ? `<span class="binder-foil-pill">${rec.foils[0]}</span>` : '';
+    const countTag = rec ? `<span class="binder-count-pill">x${rec.count}</span>` : '';
 
     return `<button
       class="binder-slot ${unlocked ? 'unlocked' : 'locked'}"
@@ -1513,7 +1686,7 @@ function renderBinderGrid() {
       <div class="binder-art">
         ${foilTag}
         ${countTag}
-        <img src="${def.character.image}" alt="${unlocked ? def.name : '未解锁角色'}">
+        <img src="${getOptimizedImageSrc(characterImageSrc(def.character))}" alt="${unlocked ? def.name : '未解锁角色'}" loading="lazy" decoding="async">
       </div>
       <div class="binder-plaque">
         <span class="binder-meta-name">${unlocked ? def.name : 'UNREVEALED'}</span>
@@ -1563,6 +1736,7 @@ binderGrid.addEventListener('click', (e) => {
   if (!slotBtn) return;
   const def = CARD_POOL.find((c) => c.id === slotBtn.dataset.cardId);
   if (!def) return;
+  e.stopPropagation();
   const rec = binderState.owned[def.id];
   sound.call('click');
   closeBinder();
@@ -1584,6 +1758,7 @@ luckBtn.addEventListener('click', (e) => {
   // 若当前卡包尚未开始撕裂，实时切换当前卡包内容与流光，并触发 360° 炫金觉醒翻转
   if ((stageState === 'idle' || stageState === 'enter') && tearState.p.to === 0) {
     currentPackRoll = generatePackRoll({ forceGod: luckArmed });
+    schedulePackImageWarmup(currentPackRoll.entries);
     syncPackGodVisual();
     if (luckArmed) {
       if (!prefersReducedMotion) {
@@ -1631,6 +1806,7 @@ function enterFreshPack() {
   currentTheme = candidates[Math.floor(rand(0, candidates.length))];
 
   currentPackRoll = generatePackRoll({ forceGod: luckArmed });
+  schedulePackImageWarmup(currentPackRoll.entries);
 
   pack.style.setProperty('--pack-color', currentTheme.color);
   pack.style.setProperty('--pack-highlight', currentTheme.highlight);
@@ -1646,6 +1822,10 @@ function enterFreshPack() {
   flipAllBtn.hidden = true;
   againBtn.hidden = true;
 
+  lastClipP = -1;
+  lastGlintX = '';
+  lastGlintOp = '';
+  lastShineOp = '';
   for (const f of pouchFaces) f.style.clipPath = '';
   bodyLip.style.clipPath = '';
   for (const seg of stripSegments) {
@@ -1653,13 +1833,14 @@ function enterFreshPack() {
     seg.locked = false;
     seg.el.style.transform = '';
   }
-  for (const g of gussetSlices) g.el.style.top = g.defaultTop + '%';
+  for (const g of gussetSlices) {
+    g.torn = false;
+    g.el.style.top = g.defaultTop + '%';
+  }
 
   tearFlap.className = 'tear-flap';
   tearFlap.style.transform = '';
-  lightJet.style.cssText = '';
   pack.style.visibility = '';
-  jetAnchor.style.visibility = '';
   pack.classList.remove('tearing', 'wincing', 'tugging');
   scene.classList.remove('flat');
 
@@ -1749,7 +1930,7 @@ function triggerPackBurst() {
 
   if (prefersReducedMotion) {
     pack.style.visibility = 'hidden';
-    jetAnchor.style.visibility = 'hidden';
+    clearLightJet();
     tearFlap.className = 'tear-flap';
   } else {
     stripFlight = {
@@ -2013,9 +2194,29 @@ againBtn.addEventListener('click', (e) => {
   if (openedByKeyboard) grabZone.focus();
 });
 
-/* ---------- 主渲染循环 ---------- */
+/* ---------- 主渲染循环（零逐帧数组分配 + 脏值过滤 + 隐藏标签自动休眠） ---------- */
+const coreSprings = [
+  packPose.x,
+  packPose.y,
+  packPose.rx,
+  packPose.ry,
+  packPose.rz,
+  pupilOffset.x,
+  pupilOffset.y,
+  tearState.p,
+  tearState.zAngle,
+  tearState.xAngle,
+  squeezeSpring,
+  jetGlowSpring,
+];
+
+let rafId = 0;
+
 function tick(nowMs) {
-  const dt = Math.min(0.05, (nowMs - lastFrameMs) / 1000);
+  rafId = 0;
+  if (document.hidden) return;
+
+  const dt = Math.min(0.05, Math.max(0.001, (nowMs - lastFrameMs) / 1000));
   lastFrameMs = nowMs;
   clockSec += dt;
   pointerShakeEnergy *= Math.exp(-dt * 4.5);
@@ -2032,8 +2233,8 @@ function tick(nowMs) {
   if (stageState === 'enter' || stageState === 'idle') {
     const dragDamp = dragSession?.moved ? 0.25 : 1;
     const tiltFactor = dragDamp * (prefersReducedMotion ? 0.5 : 1);
-    const nx = pointer.inside ? clamp((pointer.x / window.innerWidth) * 2 - 1, -1, 1) : 0;
-    const ny = pointer.inside ? clamp((pointer.y / window.innerHeight) * 2 - 1, -1, 1) : 0;
+    const nx = pointer.inside ? clamp((pointer.x / viewportW) * 2 - 1, -1, 1) : 0;
+    const ny = pointer.inside ? clamp((pointer.y / viewportH) * 2 - 1, -1, 1) : 0;
 
     packPose.y.to = Math.sin(clockSec * 1.4) * 7 * motionScale + verticalTug;
     packPose.ry.to = nx * 22 * tiltFactor;
@@ -2049,36 +2250,36 @@ function tick(nowMs) {
 
   if (clockSec > nextBlinkSec) {
     nextBlinkSec = clockSec + rand(2.2, 5.4);
-    if (motionScale && !isBeingTorn) triggerBlink(packEyes);
+    if (motionScale && !isBeingTorn && pack.style.visibility !== 'hidden') triggerBlink(packEyes);
   }
 
-  // 吉祥物瞳孔跟随指针
-  {
-    const dx = pointer.x - (window.innerWidth / 2 + packPose.x.x);
-    const dy = pointer.y - (window.innerHeight / 2 + packPose.y.x - packHeight * 0.02);
+  // 吉祥物瞳孔跟随指针（仅在卡包可见且未坠落时计算）
+  if (!packFall && pack.style.visibility !== 'hidden') {
+    const dx = pointer.x - (viewportW / 2 + packPose.x.x);
+    const dy = pointer.y - (viewportH / 2 + packPose.y.x - packHeight * 0.02);
     const dist = Math.hypot(dx, dy) || 1;
     const maxShift = pointer.inside ? Math.min(1, dist / 260) * packWidth * 0.035 : 0;
     pupilOffset.x.to = (dx / dist) * maxShift;
     pupilOffset.y.to = (dy / dist) * maxShift;
   }
 
-  // 240Hz 子步进更新全部弹簧
-  const allSprings = [
-    ...Object.values(packPose),
-    ...Object.values(pupilOffset),
-    tearState.p,
-    tearState.zAngle,
-    tearState.xAngle,
-    squeezeSpring,
-    jetGlowSpring,
-    ...jetRibbons.map((r) => r.growth),
-    ...cards.flatMap((c) => [...Object.values(c.pose), c.flip]),
-    ...(showcaseCard ? Object.values(showcaseCard.pose) : []),
-  ];
-  const substeps = Math.max(1, Math.ceil(dt * 240));
+  // 180Hz 子步进更新弹簧（零临时数组分配，静止弹簧自动短路）
+  const stepJetSprings = jetGlowSpring.x > 0.003 || jetGlowSpring.to > 0;
+  const substeps = Math.max(1, Math.min(8, Math.ceil(dt * 180)));
   const subDt = dt / substeps;
   for (let s = 0; s < substeps; s++) {
-    for (const sp of allSprings) sp.step(subDt);
+    for (let i = 0; i < coreSprings.length; i++) coreSprings[i].step(subDt);
+    if (stepJetSprings) {
+      for (let i = 0; i < jetRibbons.length; i++) jetRibbons[i].growth.step(subDt);
+    }
+    for (let i = 0; i < cards.length; i++) {
+      const list = cards[i].springList;
+      for (let j = 0; j < list.length; j++) list[j].step(subDt);
+    }
+    if (showcaseCard) {
+      const list = showcaseCard.springList;
+      for (let j = 0; j < list.length; j++) list[j].step(subDt);
+    }
   }
 
   // 撕裂推进、铝箔裂口星火与音效联动
@@ -2097,8 +2298,8 @@ function tick(nowMs) {
       for (const b of jetRibbons) if (b.active) b.growth.v += dp * 6;
 
       // 沿撕裂尖端实时迸射铝箔金属与虹彩火花
-      sparkCarry += dp * 46;
-      const emitCount = Math.min(6, Math.floor(sparkCarry));
+      sparkCarry += dp * 38;
+      const emitCount = Math.min(5, Math.floor(sparkCarry));
       if (emitCount > 0) {
         sparkCarry -= emitCount;
         const tipX = tearState.dir > 0 ? p * 100 : 100 - p * 100;
@@ -2119,26 +2320,16 @@ function tick(nowMs) {
       }
     }
 
-    if (dp > 0 || Math.abs(tearState.p.v) > 0.001) {
+    if (Math.abs(p - lastClipP) > 0.0025 || (p >= 0.99 && lastClipP < 0.99) || Math.abs(tearState.p.v) > 0.02) {
       updateTearClips(p);
     }
 
     const breeze = dragSession ? 0 : motionScale * (Math.sin(clockSec * 5.3) + Math.sin(clockSec * 8.7) * 0.5);
-    tearFlap.style.transform = `rotateZ(${(tearState.zAngle.x + breeze) * tearState.dir}deg) rotateX(${tearState.xAngle.x + breeze * 1.5}deg)`;
+    tearFlap.style.transform = `rotateZ(${((tearState.zAngle.x + breeze) * tearState.dir).toFixed(2)}deg) rotateX(${(tearState.xAngle.x + breeze * 1.5).toFixed(2)}deg)`;
 
     if (p > 0.985 && tearState.p.to >= 1) {
       triggerPackBurst();
     }
-  }
-
-  // 彩虹光流步进
-  jetGlowSpring.to =
-    (stageState === 'idle' && tearState.p.x > 0) || ((stageState === 'open' || stageState === 'spread') && !prefersReducedMotion && !jetDrained)
-      ? 1
-      : 0;
-  if (jetGlowSpring.x > 0.003 || jetGlowSpring.to) {
-    lightJet.style.opacity = jetGlowSpring.x.toFixed(3);
-    stepLightJet(dt);
   }
 
   // 撕断封口条抛物线飞走
@@ -2148,7 +2339,7 @@ function tick(nowMs) {
     stripFlight.y += stripFlight.vy * dt;
     stripFlight.rz += stripFlight.vrz * dt;
     stripFlight.rx += stripFlight.vrx * dt;
-    tearFlap.style.transform = `translate3d(${stripFlight.x}px, ${stripFlight.y}px, 0) rotateZ(${stripFlight.rz * tearState.dir}deg) rotateX(${stripFlight.rx}deg)`;
+    tearFlap.style.transform = `translate3d(${stripFlight.x.toFixed(1)}px, ${stripFlight.y.toFixed(1)}px, 0) rotateZ(${(stripFlight.rz * tearState.dir).toFixed(1)}deg) rotateX(${stripFlight.rx.toFixed(1)}deg)`;
     if (clockSec - openedAtSec > 1.6) {
       stripFlight = null;
       tearFlap.className = 'tear-flap';
@@ -2159,7 +2350,7 @@ function tick(nowMs) {
   if (stageState === 'open' && !packFall && !prefersReducedMotion && clockSec - openedAtSec > 0.02) {
     packFall = { y: 0, v: (1500 * packHeight) / 420 };
   }
-  if (packFall && packFall.y < window.innerHeight) {
+  if (packFall && packFall.y < viewportH) {
     packFall.v += 2800 * dt;
     packFall.y += packFall.v * dt;
     packPose.rz.to = tearState.dir * 9;
@@ -2168,46 +2359,79 @@ function tick(nowMs) {
   if (pack.style.visibility !== 'hidden') {
     const fallY = packFall ? packFall.y : 0;
     pack.style.transform =
-      `translate3d(${packPose.x.x}px, ${packPose.y.x + fallY}px, 0) ` +
-      `rotateX(${packPose.rx.x}deg) rotateY(${packPose.ry.x}deg) rotateZ(${packPose.rz.x}deg) ` +
-      `scale3d(${1 + 0.03 * squeezeSpring.x}, ${1 - 0.06 * squeezeSpring.x}, 1)`;
+      `translate3d(${packPose.x.x.toFixed(2)}px, ${(packPose.y.x + fallY).toFixed(2)}px, 0) ` +
+      `rotateX(${packPose.rx.x.toFixed(2)}deg) rotateY(${packPose.ry.x.toFixed(2)}deg) rotateZ(${packPose.rz.x.toFixed(2)}deg) ` +
+      `scale3d(${(1 + 0.03 * squeezeSpring.x).toFixed(4)}, ${(1 - 0.06 * squeezeSpring.x).toFixed(4)}, 1)`;
 
     if (!packFall) {
-      pack.style.setProperty('--glint-x', clamp(-packPose.ry.x * 0.12, -1.5, 3).toFixed(2));
-      pack.style.setProperty('--glint-op', clamp(0.8 - packPose.ry.x * 0.012, 0.45, 1).toFixed(2));
-      pack.style.setProperty('--shine-pos', clamp(50 + packPose.ry.x * 1.2, 20, 80).toFixed(1));
-      pack.style.setProperty('--shine-op', clamp(0.85 + packPose.rx.x * 0.015, 0.5, 1).toFixed(2));
-      pack.style.setProperty('--hue-shift', clamp(packPose.ry.x * 1.2 + packPose.rx.x * 0.8, -22, 22).toFixed(1));
-      for (const pEl of packPupils) {
-        pEl.style.transform = `translate(${pupilOffset.x.x}px, ${pupilOffset.y.x}px)`;
+      const gx = clamp(-packPose.ry.x * 0.12, -1.5, 3).toFixed(2);
+      const go = clamp(0.8 - packPose.ry.x * 0.012, 0.45, 1).toFixed(2);
+      const so = clamp(0.85 + packPose.rx.x * 0.015, 0.5, 1).toFixed(2);
+      if (gx !== lastGlintX) {
+        lastGlintX = gx;
+        pack.style.setProperty('--glint-x', gx);
+      }
+      if (go !== lastGlintOp) {
+        lastGlintOp = go;
+        pack.style.setProperty('--glint-op', go);
+      }
+      if (so !== lastShineOp) {
+        lastShineOp = so;
+        pack.style.setProperty('--shine-op', so);
+      }
+      if (Math.abs(pupilOffset.x.x - lastPupilX) > 0.06 || Math.abs(pupilOffset.y.x - lastPupilY) > 0.06) {
+        lastPupilX = pupilOffset.x.x;
+        lastPupilY = pupilOffset.y.x;
+        const pTransform = `translate3d(${lastPupilX.toFixed(2)}px, ${lastPupilY.toFixed(2)}px, 0)`;
+        for (const pEl of packPupils) pEl.style.transform = pTransform;
       }
     }
-    if (fallY > window.innerHeight) pack.style.visibility = 'hidden';
+    if (fallY > viewportH) pack.style.visibility = 'hidden';
   }
 
   if (!packFall) {
-    jetAnchorFrozen = { y: packPose.y.x, rx: packPose.rx.x, ry: packPose.ry.x, rz: packPose.rz.x, sq: squeezeSpring.x };
-    jetAnchor.style.transform = pack.style.transform;
+    jetAnchorFrozen.y = packPose.y.x;
+    jetAnchorFrozen.rx = packPose.rx.x;
+    jetAnchorFrozen.ry = packPose.ry.x;
+    jetAnchorFrozen.rz = packPose.rz.x;
+    jetAnchorFrozen.sq = squeezeSpring.x;
   } else if (Math.abs(jetAnchorFrozen.rz) + Math.abs(jetAnchorFrozen.rx) + Math.abs(jetAnchorFrozen.sq) > 0.01) {
     const decay = Math.exp(-dt / 0.05);
     jetAnchorFrozen.rz *= decay;
     jetAnchorFrozen.rx *= decay;
     jetAnchorFrozen.ry *= decay;
     jetAnchorFrozen.sq *= decay;
-    jetAnchor.style.transform =
-      `translate3d(${packPose.x.x}px, ${jetAnchorFrozen.y}px, 0) ` +
-      `rotateX(${jetAnchorFrozen.rx}deg) rotateY(${jetAnchorFrozen.ry}deg) rotateZ(${jetAnchorFrozen.rz}deg) ` +
-      `scale3d(${1 + 0.03 * jetAnchorFrozen.sq}, ${1 - 0.06 * jetAnchorFrozen.sq}, 1)`;
   }
 
-  groundShadow.style.transform = `translate3d(${packPose.x.x}px, ${packHeight / 2 + 26}px, 0) scale(${1 - packPose.y.x / 300})`;
-  groundShadow.style.opacity = String(
+  // Canvas 2D 彩虹光流步进
+  jetGlowSpring.to =
+    (stageState === 'idle' && tearState.p.x > 0) || ((stageState === 'open' || stageState === 'spread') && !prefersReducedMotion && !jetDrained)
+      ? 1
+      : 0;
+  if (jetGlowSpring.x > 0.003 || jetGlowSpring.to) {
+    stepLightJet(dt);
+  } else if (jetCanvasDirty) {
+    clearLightJet();
+  }
+
+  const shadowOpNum =
     stageState === 'enter' || stageState === 'idle'
       ? clamp(1 - Math.abs(packPose.x.x) / 300, 0, 1)
       : packFall
         ? clamp(1 - packFall.y / 160, 0, 1)
-        : 0
-  );
+        : 0;
+  const shadowOpStr = shadowOpNum.toFixed(3);
+  if (shadowOpStr !== lastGroundShadowOp) {
+    lastGroundShadowOp = shadowOpStr;
+    groundShadow.style.opacity = shadowOpStr;
+  }
+  if (shadowOpNum > 0.001) {
+    const shadowCss = `translate3d(${packPose.x.x.toFixed(2)}px, ${(packHeight / 2 + 26).toFixed(1)}px, 0) scale(${(1 - packPose.y.x / 300).toFixed(4)})`;
+    if (shadowCss !== lastGroundShadowCss) {
+      lastGroundShadowCss = shadowCss;
+      groundShadow.style.transform = shadowCss;
+    }
+  }
 
   // 卡牌出包、螺旋与扇形交互
   if (stageState === 'open' && !orbitStartedAt && prefersReducedMotion) {
@@ -2226,12 +2450,14 @@ function tick(nowMs) {
     if (c.phase === 'orbit') stepCardOrbit(c);
   }
 
-  [...cards].sort((a, b) => a.pose.z.x - b.pose.z.x).forEach((c, rankIdx) => {
-    c.depthRank = rankIdx + 1;
-  });
+  if (cards.length) {
+    [...cards].sort((a, b) => a.pose.z.x - b.pose.z.x).forEach((c, rankIdx) => {
+      c.depthRank = rankIdx + 1;
+    });
+  }
 
   const hoveredTarget = binderModal.hidden && (pointer.inside || pointer.tapped) ? hitTestHoveredCard() : null;
-  const isPortraitLayout = window.innerHeight > window.innerWidth * 1.15;
+  const isPortraitLayout = viewportH > viewportW * 1.15;
   pointer.tapped = false;
 
   for (const c of cards) {
@@ -2292,10 +2518,10 @@ function tick(nowMs) {
 
       if (isZoomed) {
         p.x.to = 0;
-        p.y.to = -window.innerHeight * 0.04;
+        p.y.to = -viewportH * 0.04;
         p.z.to = 260;
         p.rz.to = 0;
-        p.s.to = Math.min(1.32, (window.innerWidth * 0.78) / (packWidth * 0.84));
+        p.s.to = Math.min(1.32, (viewportW * 0.78) / (packWidth * 0.84));
         p.rx.to = (0.5 - c.hy) * 32;
         p.ry.to = (c.hx - 0.5) * 36;
       } else if (zoomedCard || showcaseCard) {
@@ -2324,20 +2550,36 @@ function tick(nowMs) {
     const totalRy = tiltRy + c.flip.x;
 
     c.el.style.transform =
-      `translate3d(${p.x.x}px, ${p.y.x}px, ${p.z.x}px) ` +
-      `rotateZ(${p.rz.x}deg) rotateX(${rx}deg) rotateY(${totalRy}deg) scale(${p.s.x})`;
+      `translate3d(${p.x.x.toFixed(2)}px, ${p.y.x.toFixed(2)}px, ${p.z.x.toFixed(2)}px) ` +
+      `rotateZ(${p.rz.x.toFixed(2)}deg) rotateX(${rx.toFixed(2)}deg) rotateY(${totalRy.toFixed(2)}deg) scale(${p.s.x.toFixed(4)})`;
 
     if (isFree) {
       c.elevated = zoomedCard === c || (!zoomedCard && (c.hovered || (c.elevated && p.z.x > c.fan.z + 30)));
     }
-    c.el.style.zIndex = String(zoomedCard === c ? 20 : c.elevated ? 10 : c.phase === 'orbit' || isPortraitLayout ? c.depthRank : cards.length - c.idx);
+    const nextZ = String(zoomedCard === c ? 20 : c.elevated ? 10 : c.phase === 'orbit' || isPortraitLayout ? c.depthRank : cards.length - c.idx);
+    if (nextZ !== c.lastZIndex) {
+      c.lastZIndex = nextZ;
+      c.el.style.zIndex = nextZ;
+    }
 
+    // 仅当角度变化超过阈值时更新全息 CSS 变量，大幅减少非悬停卡片重绘
     if (c.phase === 'fanned' && c.frontShown) {
-      const nx = clamp(tiltRy / 24, -1, 1);
-      const ny = clamp(rx / 24, -1, 1);
-      c.faceEl.style.setProperty('--px', (50 + nx * 50).toFixed(1));
-      c.faceEl.style.setProperty('--py', (50 - ny * 50).toFixed(1));
-      c.faceEl.style.setProperty('--hyp', Math.min(1, Math.hypot(nx, ny)).toFixed(3));
+      // 触屏仅在卡牌被操作时更新全息光照，静置的卡面可复用已绘制的纹理。
+      const trackLight = !isCoarsePointer || c.hovered || zoomedCard === c;
+      const nx = trackLight ? clamp(tiltRy / 24, -1, 1) : 0;
+      const ny = trackLight ? clamp(rx / 24, -1, 1) : 0;
+      const px = Math.round((50 + nx * 50) * 2) / 2;
+      const py = Math.round((50 - ny * 50) * 2) / 2;
+      const hyp = Math.round(Math.min(1, Math.hypot(nx, ny)) * 50) / 50;
+      const threshold = c.hovered || zoomedCard === c ? 0.4 : 1.5;
+      if (Math.abs(px - c.lastPx) >= threshold || Math.abs(py - c.lastPy) >= threshold || Math.abs(hyp - c.lastHyp) >= 0.04) {
+        c.lastPx = px;
+        c.lastPy = py;
+        c.lastHyp = hyp;
+        c.faceEl.style.setProperty('--px', String(px));
+        c.faceEl.style.setProperty('--py', String(py));
+        c.faceEl.style.setProperty('--hyp', String(hyp));
+      }
     }
   }
 
@@ -2348,13 +2590,21 @@ function tick(nowMs) {
     sp.rx.to = active ? (0.5 - showcaseCard.hy) * 32 : Math.cos(clockSec * 1.1) * 6 * motionScale;
     sp.ry.to = active ? (showcaseCard.hx - 0.5) * 36 : Math.sin(clockSec * 0.9) * 14 * motionScale;
     showcaseCard.el.style.transform =
-      `translate3d(${sp.x.x}px, ${sp.y.x}px, ${sp.z.x}px) ` +
-      `rotateX(${sp.rx.x}deg) rotateY(${sp.ry.x}deg) scale(${sp.s.x})`;
+      `translate3d(${sp.x.x.toFixed(2)}px, ${sp.y.x.toFixed(2)}px, ${sp.z.x.toFixed(2)}px) ` +
+      `rotateX(${sp.rx.x.toFixed(2)}deg) rotateY(${sp.ry.x.toFixed(2)}deg) scale(${sp.s.x.toFixed(4)})`;
     const nx = clamp(sp.ry.x / 24, -1, 1);
     const ny = clamp(sp.rx.x / 24, -1, 1);
-    showcaseCard.faceEl.style.setProperty('--px', (50 + nx * 50).toFixed(1));
-    showcaseCard.faceEl.style.setProperty('--py', (50 - ny * 50).toFixed(1));
-    showcaseCard.faceEl.style.setProperty('--hyp', Math.min(1, Math.hypot(nx, ny)).toFixed(3));
+    const px = Math.round((50 + nx * 50) * 2) / 2;
+    const py = Math.round((50 - ny * 50) * 2) / 2;
+    const hyp = Math.round(Math.min(1, Math.hypot(nx, ny)) * 50) / 50;
+    if (Math.abs(px - showcaseCard.lastPx) >= 0.5 || Math.abs(py - showcaseCard.lastPy) >= 0.5) {
+      showcaseCard.lastPx = px;
+      showcaseCard.lastPy = py;
+      showcaseCard.lastHyp = hyp;
+      showcaseCard.faceEl.style.setProperty('--px', String(px));
+      showcaseCard.faceEl.style.setProperty('--py', String(py));
+      showcaseCard.faceEl.style.setProperty('--hyp', String(hyp));
+    }
   }
 
   if (stageState === 'open' && orbitStartedAt && clockSec > orbitStartedAt + (prefersReducedMotion ? 0.1 : ORBIT_DURATION + 0.22)) {
@@ -2363,46 +2613,53 @@ function tick(nowMs) {
     if (openedByKeyboard) (flipAllBtn.hidden ? againBtn : flipAllBtn).focus();
   }
 
-  // 绘制纸屑、火花与翻牌冲击波
+  // 绘制纸屑、火花与翻牌冲击波（原地压缩数组，避免每帧 GC 分配）
   if (confettiDirty) {
     ctx2d.setTransform(1, 0, 0, 1, 0, 0);
     ctx2d.clearRect(0, 0, confettiCanvas.width, confettiCanvas.height);
     confettiDirty = false;
   }
 
-  const dpr = confettiCanvas.width / window.innerWidth;
-  const originX = window.innerWidth / 2;
-  const originY = window.innerHeight * 0.4;
+  const dpr = confettiDpr;
+  const originX = viewportW / 2;
+  const originY = viewportH * 0.4;
   const deg = Math.PI / 180;
 
   // 1. 冲击波扩散光环
   if (shockRings.length) {
     ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
-    shockRings = shockRings.filter((ring) => {
+    let wIdx = 0;
+    for (let i = 0; i < shockRings.length; i++) {
+      const ring = shockRings[i];
       ring.age += dt;
-      if (ring.age < 0) return true;
+      if (ring.age < 0) {
+        shockRings[wIdx++] = ring;
+        continue;
+      }
       const u = ring.age / ring.life;
-      if (u >= 1) return false;
+      if (u >= 1) continue;
       const ease = 1 - Math.pow(1 - u, 3);
       const r = ring.r0 + (ring.r1 - ring.r0) * ease;
-      ctx2d.save();
       ctx2d.globalAlpha = Math.pow(1 - u, 1.6) * 0.9;
       ctx2d.strokeStyle = ring.color;
       ctx2d.lineWidth = Math.max(0.5, ring.width * (1 - u * 0.7));
       ctx2d.beginPath();
       ctx2d.arc(ring.x, ring.y, r, 0, Math.PI * 2);
       ctx2d.stroke();
-      ctx2d.restore();
       confettiDirty = true;
-      return true;
-    });
+      shockRings[wIdx++] = ring;
+    }
+    shockRings.length = wIdx;
+    ctx2d.globalAlpha = 1;
   }
 
   // 2. 四芒星火花粒子
   if (sparkParticles.length) {
-    sparkParticles = sparkParticles.filter((sp) => {
+    let wIdx = 0;
+    for (let i = 0; i < sparkParticles.length; i++) {
+      const sp = sparkParticles[i];
       sp.age += dt;
-      if (sp.age >= sp.life) return false;
+      if (sp.age >= sp.life) continue;
       sp.vy += sp.gravity * dt;
       sp.vx *= 1 - Math.min(0.9, 2.4 * dt);
       sp.x += sp.vx * dt;
@@ -2416,61 +2673,89 @@ function tick(nowMs) {
       ctx2d.globalAlpha = Math.pow(1 - u, 1.25);
       ctx2d.fillStyle = sp.color;
       ctx2d.fill(STAR_SPARK_PATH);
-      ctx2d.globalAlpha = 1;
       confettiDirty = true;
-      return true;
-    });
+      sparkParticles[wIdx++] = sp;
+    }
+    sparkParticles.length = wIdx;
+    ctx2d.globalAlpha = 1;
   }
 
   // 3. 3D 翻滚彩纸屑
-  confettiBits = confettiBits.filter((b) => {
-    if (b.age === undefined || (b.age += dt) < 0) return true;
-    if (b.insidePouch) {
-      b.ly -= (b.upSpeed * dt / packHeight) * 100;
-      b.rot += b.spin * dt;
-      if (b.ly > tearYAt(b.lx)) return true;
-      [b.x, b.y, b.z] = packLocalToStage(b.lx, b.ly, b.lz);
-      b.insidePouch = false;
-      b.age = 0;
-      b.rot0 = b.rot;
-      b.vx = Math.sin(b.spreadAngle) * b.burstSpeed;
-      b.vy = -Math.cos(b.spreadAngle) * b.burstSpeed;
-      b.vz = rand(0, 160);
+  if (confettiBits.length) {
+    let wIdx = 0;
+    for (let i = 0; i < confettiBits.length; i++) {
+      const b = confettiBits[i];
+      if (b.age === undefined || (b.age += dt) < 0) {
+        confettiBits[wIdx++] = b;
+        continue;
+      }
+      if (b.insidePouch) {
+        b.ly -= ((b.upSpeed * dt) / packHeight) * 100;
+        b.rot += b.spin * dt;
+        if (b.ly > tearYAt(b.lx)) {
+          confettiBits[wIdx++] = b;
+          continue;
+        }
+        [b.x, b.y, b.z] = packLocalToStage(b.lx, b.ly, b.lz);
+        b.insidePouch = false;
+        b.age = 0;
+        b.rot0 = b.rot;
+        b.vx = Math.sin(b.spreadAngle) * b.burstSpeed;
+        b.vy = -Math.cos(b.spreadAngle) * b.burstSpeed;
+        b.vz = rand(0, 160);
+      }
+
+      b.z += b.vz * dt;
+      b.vy += 2600 * dt;
+      b.vx += (Math.sin(b.phase) * b.flutterAmp + b.driftX) * dt;
+
+      const speed = Math.hypot(b.vx, b.vy);
+      const dragFactor = 1 / (1 + b.dragCoeff * Math.min(1, 0.06 + b.age / 0.45) * speed * dt);
+      const tumbleRate = 0.35 + speed / 800;
+
+      b.vx *= dragFactor;
+      b.vy *= dragFactor;
+      b.x += b.vx * dt;
+      b.y += b.vy * dt;
+      b.rot += b.spin * tumbleRate * dt;
+      b.phase += 7 * tumbleRate * dt;
+
+      if (b.y >= viewportH / 2 + 40) continue;
+
+      const persp = 1400 / (1400 - b.z);
+      const screenX = originX + b.x * persp;
+      const screenY = originY + (viewportH * 0.1 + b.y) * persp;
+      confettiBits[wIdx++] = b;
+
+      // 屏外纸屑保留轨迹，回到画面时再绘制。
+      if (isCoarsePointer) {
+        const margin = 8 * Math.abs(persp) * b.scale + 2;
+        if (screenX < -margin || screenX > viewportW + margin || screenY < -margin || screenY > viewportH + margin) continue;
+      }
+
+      const k = dpr * persp * b.scale;
+      const cr = Math.cos(b.rot * deg);
+      const sr = Math.sin(b.rot * deg);
+      const foreshorten = Math.cos((b.rot - b.rot0) * 0.7 * deg);
+
+      ctx2d.setTransform(k * cr, k * sr, -k * sr * foreshorten, k * cr * foreshorten, screenX * dpr, screenY * dpr);
+      ctx2d.fillStyle = b.color;
+      ctx2d.fill(CONFETTI_SHAPES[b.shapeIdx]);
+      confettiDirty = true;
     }
+    confettiBits.length = wIdx;
+  }
 
-    b.z += b.vz * dt;
-    b.vy += 2600 * dt;
-    b.vx += (Math.sin(b.phase) * b.flutterAmp + b.driftX) * dt;
-
-    const speed = Math.hypot(b.vx, b.vy);
-    const dragFactor = 1 / (1 + b.dragCoeff * Math.min(1, 0.06 + b.age / 0.45) * speed * dt);
-    const tumbleRate = 0.35 + speed / 800;
-
-    b.vx *= dragFactor;
-    b.vy *= dragFactor;
-    b.x += b.vx * dt;
-    b.y += b.vy * dt;
-    b.rot += b.spin * tumbleRate * dt;
-    b.phase += 7 * tumbleRate * dt;
-
-    if (b.y >= window.innerHeight / 2 + 40) return false;
-
-    const persp = 1400 / (1400 - b.z);
-    const k = dpr * persp * b.scale;
-    const cr = Math.cos(b.rot * deg);
-    const sr = Math.sin(b.rot * deg);
-    const foreshorten = Math.cos((b.rot - b.rot0) * 0.7 * deg);
-
-    ctx2d.setTransform(k * cr, k * sr, -k * sr * foreshorten, k * cr * foreshorten, (originX + b.x * persp) * dpr, (originY + (window.innerHeight * 0.1 + b.y) * persp) * dpr);
-    ctx2d.fillStyle = b.color;
-    ctx2d.fill(CONFETTI_SHAPES[b.shapeIdx]);
-    confettiDirty = true;
-    return true;
-  });
-
-  requestAnimationFrame(tick);
+  rafId = requestAnimationFrame(tick);
 }
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && !rafId) {
+    lastFrameMs = performance.now();
+    rafId = requestAnimationFrame(tick);
+  }
+});
 
 measureStage();
 enterFreshPack();
-requestAnimationFrame(tick);
+rafId = requestAnimationFrame(tick);
